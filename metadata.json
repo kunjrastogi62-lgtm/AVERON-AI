@@ -1,0 +1,6 @@
+{
+  "name": "Averon AI",
+  "description": "Averon AI by Averon Technologies — Think. Create. Discover. A dark, minimal conversational AI platform powered by Google Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

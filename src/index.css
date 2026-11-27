@@ -1,0 +1,238 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg-canvas: #06080d;
+  --bg-surface: #0b0f17;
+  --bg-elevated: #111827;
+  --bg-composer: #0f1522;
+  --border-hairline: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.24);
+  --accent-primary: #2563eb;
+  --accent-indigo: #4f46e5;
+  --accent-cyan: #38bdf8;
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: "DM Sans", system-ui, -apple-system, sans-serif;
+    letter-spacing: 0.01em;
+    overflow-x: hidden;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Flowing dark atmosphere wave layers (compositor-only: transform & opacity) */
+@keyframes averon-wave-drift-a {
+  0% {
+    transform: translate3d(-6%, -4%, 0) scale(1) rotate(0deg);
+    opacity: 0.58;
+  }
+  50% {
+    transform: translate3d(5%, 4%, 0) scale(1.08) rotate(8deg);
+    opacity: 0.82;
+  }
+  100% {
+    transform: translate3d(-6%, -4%, 0) scale(1) rotate(0deg);
+    opacity: 0.58;
+  }
+}
+
+@keyframes averon-wave-drift-b {
+  0% {
+    transform: translate3d(6%, 3%, 0) scale(1.04) rotate(0deg);
+    opacity: 0.45;
+  }
+  50% {
+    transform: translate3d(-5%, -5%, 0) scale(0.96) rotate(-10deg);
+    opacity: 0.72;
+  }
+  100% {
+    transform: translate3d(6%, 3%, 0) scale(1.04) rotate(0deg);
+    opacity: 0.45;
+  }
+}
+
+@keyframes averon-wave-ribbon {
+  0% {
+    transform: translate3d(-8%, 2%, 0) skewY(-4deg) scaleX(1.02);
+    opacity: 0.34;
+  }
+  50% {
+    transform: translate3d(8%, -3%, 0) skewY(3deg) scaleX(1.1);
+    opacity: 0.55;
+  }
+  100% {
+    transform: translate3d(-8%, 2%, 0) skewY(-4deg) scaleX(1.02);
+    opacity: 0.34;
+  }
+}
+
+.averon-wave-a {
+  animation: averon-wave-drift-a 22s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.averon-wave-b {
+  animation: averon-wave-drift-b 28s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.averon-wave-ribbon {
+  animation: averon-wave-ribbon 19s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .averon-wave-a,
+  .averon-wave-b,
+  .averon-wave-ribbon {
+    animation: none !important;
+  }
+}
+
+/* Subtle dark scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.2);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.35);
+}
+
+/* Markdown prose inside Averon AI chat responses */
+.averon-prose {
+  color: var(--text-primary);
+  font-size: 0.96875rem;
+  line-height: 1.68;
+}
+
+.averon-prose > *:first-child {
+  margin-top: 0;
+}
+
+.averon-prose > *:last-child {
+  margin-bottom: 0;
+}
+
+.averon-prose p {
+  margin: 0.75rem 0;
+}
+
+.averon-prose h1,
+.averon-prose h2,
+.averon-prose h3,
+.averon-prose h4 {
+  font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+  font-weight: 600;
+  color: #f8fafc;
+  margin-top: 1.35rem;
+  margin-bottom: 0.55rem;
+  letter-spacing: -0.01em;
+}
+
+.averon-prose h1 {
+  font-size: 1.35rem;
+}
+
+.averon-prose h2 {
+  font-size: 1.175rem;
+}
+
+.averon-prose h3 {
+  font-size: 1.05rem;
+}
+
+.averon-prose ul,
+.averon-prose ol {
+  margin: 0.65rem 0;
+  padding-left: 1.4rem;
+}
+
+.averon-prose ul {
+  list-style-type: disc;
+}
+
+.averon-prose ol {
+  list-style-type: decimal;
+}
+
+.averon-prose li {
+  margin: 0.3rem 0;
+}
+
+.averon-prose blockquote {
+  margin: 0.9rem 0;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border-hairline);
+  border-radius: 0.625rem;
+  background: rgba(17, 24, 39, 0.55);
+  color: var(--text-secondary);
+}
+
+.averon-prose a {
+  color: #60a5fa;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.averon-prose a:hover {
+  color: #93c5fd;
+}
+
+.averon-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+  font-size: 0.875rem;
+  display: block;
+  overflow-x: auto;
+}
+
+.averon-prose th,
+.averon-prose td {
+  border: 1px solid var(--border-hairline);
+  padding: 0.55rem 0.75rem;
+  text-align: left;
+}
+
+.averon-prose th {
+  background: rgba(17, 24, 39, 0.75);
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
+.averon-prose hr {
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+  margin: 1.25rem 0;
+}
