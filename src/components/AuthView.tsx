@@ -178,7 +178,11 @@ export function AuthView({
           <span>Back to Welcome</span>
         </button>
         <span className="text-xs text-slate-400">
-          {mode === "supabase" ? "Supabase Auth" : "Preview Session"}
+          {mode === "supabase"
+            ? "Supabase Auth"
+            : mode === "preview"
+              ? "Preview Session (Local Dev)"
+              : "Configuration Required"}
         </span>
       </div>
 
@@ -249,7 +253,7 @@ export function AuthView({
                   <button
                     type="button"
                     onClick={handleGoogleSignIn}
-                    disabled={googleLoading || loading}
+                    disabled={googleLoading || loading || mode === "unconfigured"}
                     className="inline-flex min-h-[44px] w-full items-center justify-center gap-2.5 rounded-xl border border-slate-400/20 bg-[#111827] px-4 py-2.5 text-sm font-medium text-slate-100 transition-colors hover:border-slate-400/35 hover:bg-[#161E2E] disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#38BDF8]"
                   >
                     {googleLoading ? (
@@ -408,7 +412,7 @@ export function AuthView({
 
               <button
                 type="submit"
-                disabled={loading || googleLoading}
+                disabled={loading || googleLoading || mode === "unconfigured"}
                 className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[#2563EB] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#1D4ED8] disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#38BDF8]"
               >
                 {loading && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}

@@ -7,7 +7,14 @@ export type AppRoute =
   | "/terms"
   | "/cookies";
 
-export type PersistenceMode = "supabase" | "preview";
+export type PersistenceMode = "supabase" | "preview" | "unconfigured";
+
+export type AuthStatus =
+  | "initializing"
+  | "unauthenticated"
+  | "authenticated"
+  | "refreshing"
+  | "temporarily_unavailable";
 
 export interface UserProfile {
   id: string;
@@ -54,6 +61,8 @@ export interface HealthStatus {
   ok: boolean;
   mode: PersistenceMode;
   supabaseConfigured?: boolean;
+  previewAllowed?: boolean;
+  previewPersistent?: boolean;
   supabasePublicConfig?: {
     url: string;
     publishableKey: string;

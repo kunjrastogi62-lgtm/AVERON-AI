@@ -77,6 +77,12 @@ export function isSupabaseServerConfigured(): boolean {
   );
 }
 
+export function isPreviewAuthAllowed(): boolean {
+  if (process.env.ALLOW_PREVIEW_AUTH === "true") return true;
+  if (process.env.VERCEL === "1") return false;
+  return true;
+}
+
 export function getActiveModel(): string {
   const configured = process.env.GEMINI_MODEL?.trim();
   if (configured && ALLOWED_MODELS.has(configured)) {
@@ -153,6 +159,10 @@ export async function verifyAuthenticatedUser(
     };
   }
 
+  if (!isPreviewAuthAllowed()) {
+    return null;
+  }
+
   const previewUser = verifySessionToken(token);
   if (!previewUser) return null;
   return {
@@ -188,11 +198,23 @@ export function getHealthPayload() {
     supabaseConfigured && isSafePublicSupabaseKey(supabaseKey)
       ? { url: supabaseUrl, publishableKey: supabaseKey }
       : undefined;
+  const previewAllowed = !supabaseConfigured && isPreviewAuthAllowed();
+  const previewPersistent = Boolean(
+    process.env.PREVIEW_SESSION_SECRET?.trim() ||
+      process.env.SESSION_SECRET?.trim()
+  );
+  const mode = supabaseConfigured
+    ? ("supabase" as const)
+    : previewAllowed
+      ? ("preview" as const)
+      : ("unconfigured" as const);
 
   return {
     ok: true,
-    mode: supabaseConfigured ? ("supabase" as const) : ("preview" as const),
+    mode,
     supabaseConfigured,
+    previewAllowed,
+    previewPersistent,
     supabasePublicConfig: safePublicConfig,
     model: getActiveModel(),
     geminiConfigured: Boolean(

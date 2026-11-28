@@ -29,7 +29,9 @@ import {
   type KeyboardEvent,
 } from "react";
 import {
+  clearLastApiNotice,
   createConversation,
+  getLastApiNotice,
   listConversations,
   listMessages,
   removeConversation,
@@ -41,6 +43,7 @@ import {
 } from "../lib/averonApi";
 import type {
   AppRoute,
+  AuthStatus,
   ChatAttachment,
   ChatMessage,
   Conversation,
@@ -86,7 +89,9 @@ interface ChatWorkspaceProps {
   user: UserProfile;
   model: string;
   mode: PersistenceMode;
+  authStatus?: AuthStatus;
   onUserUpdated: (user: UserProfile) => void;
+  onSessionExpired?: (reason?: string) => void;
   onSignOut: () => void;
   onNavigate: (route: AppRoute) => void;
 }
@@ -95,7 +100,9 @@ export function ChatWorkspace({
   user,
   model,
   mode,
+  authStatus = "authenticated",
   onUserUpdated,
+  onSessionExpired,
   onSignOut,
   onNavigate,
 }: ChatWorkspaceProps) {
@@ -136,7 +143,12 @@ export function ChatWorkspace({
 
   const refreshConversations = useCallback(async () => {
     setLoadingThreads(true);
+    clearLastApiNotice();
     const list = await listConversations(user.id);
+    const notice = getLastApiNotice();
+    if (notice) {
+      setErrorBanner(notice);
+    }
     setConversations(list);
     setLoadingThreads(false);
   }, [user.id]);
@@ -144,6 +156,14 @@ export function ChatWorkspace({
   useEffect(() => {
     refreshConversations();
   }, [refreshConversations]);
+
+  useEffect(() => {
+    if (authStatus === "temporarily_unavailable") {
+      setErrorBanner(
+        "Unable to contact the authentication service. Check your connection and try again."
+      );
+    }
+  }, [authStatus]);
 
   useEffect(() => {
     if (!activeConversationId) {
@@ -344,6 +364,10 @@ export function ChatWorkspace({
       });
 
       if (result.error) {
+        if (result.authExpired) {
+          onSessionExpired?.(result.error);
+          return;
+        }
         finalStatus = "error";
         if (activeConversationIdRef.current === convId) {
           setErrorBanner(result.error);
@@ -414,9 +438,12 @@ export function ChatWorkspace({
     if (!convId) {
       const cleanTitle =
         text.replace(/\s+/g, " ").slice(0, 48) + (text.length > 48 ? "..." : "");
+      clearLastApiNotice();
       const created = await createConversation(user.id, cleanTitle, model);
       if (!created) {
-        setErrorBanner("Unable to create a new conversation.");
+        setErrorBanner(
+          getLastApiNotice() ?? "Unable to create a new conversation."
+        );
         return;
       }
       convId = created.id;

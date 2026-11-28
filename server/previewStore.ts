@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import fs from "fs";
+import os from "os";
 import path from "path";
 
 export interface PreviewUser {
@@ -36,17 +37,50 @@ interface PreviewDatabase {
   dailyUsage: Record<string, number>;
 }
 
-const DATA_FILE = path.resolve(process.cwd(), ".averon-preview-data.json");
-const RUNTIME_SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : crypto.randomBytes(32).toString("hex");
+function resolveWritablePath(filename: string): string {
+  const cwdPath = path.resolve(process.cwd(), filename);
+  try {
+    fs.accessSync(process.cwd(), fs.constants.W_OK);
+    return cwdPath;
+  } catch {
+    return path.join(os.tmpdir(), filename);
+  }
+}
 
+const DATA_FILE = resolveWritablePath(".averon-preview-data.json");
+const SECRET_FILE = resolveWritablePath(".averon-preview-secret");
+
+function resolveSessionSecret(): string {
+  const envSecret =
+    process.env.PREVIEW_SESSION_SECRET?.trim() ||
+    process.env.SESSION_SECRET?.trim();
+  if (envSecret && envSecret.length >= 16) {
+    return envSecret;
+  }
+  try {
+    if (fs.existsSync(SECRET_FILE)) {
+      const existing = fs.readFileSync(SECRET_FILE, "utf8").trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(32).toString("hex");
+    fs.writeFileSync(SECRET_FILE, generated, { encoding: "utf8", mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString("hex");
+  }
+}
+
+const RUNTIME_SESSION_SECRET = resolveSessionSecret();
+
+let testIsolationMode = false;
+let lastLoadedMtimeMs = 0;
 let memoryStore: PreviewDatabase = loadInitialStore();
 
 function loadInitialStore(): PreviewDatabase {
   try {
     if (fs.existsSync(DATA_FILE)) {
+      const stat = fs.statSync(DATA_FILE);
+      lastLoadedMtimeMs = stat.mtimeMs;
       const raw = fs.readFileSync(DATA_FILE, "utf8");
       const parsed = JSON.parse(raw) as Partial<PreviewDatabase>;
       return {
@@ -72,17 +106,34 @@ function loadInitialStore(): PreviewDatabase {
   };
 }
 
+function syncStoreFromDisk(): void {
+  if (testIsolationMode) return;
+  try {
+    if (fs.existsSync(DATA_FILE)) {
+      const stat = fs.statSync(DATA_FILE);
+      if (stat.mtimeMs > lastLoadedMtimeMs) {
+        memoryStore = loadInitialStore();
+      }
+    }
+  } catch {
+    // Keep in-memory state
+  }
+}
+
 function persistStore(): void {
+  if (testIsolationMode) return;
   try {
     const tempFile = `${DATA_FILE}.tmp`;
     fs.writeFileSync(tempFile, JSON.stringify(memoryStore, null, 2), "utf8");
     fs.renameSync(tempFile, DATA_FILE);
+    lastLoadedMtimeMs = fs.statSync(DATA_FILE).mtimeMs;
   } catch {
     // In read-only/serverless environments, in-memory state remains active for the instance
   }
 }
 
 export function resetPreviewStoreForTests(): void {
+  testIsolationMode = true;
   memoryStore = {
     users: [],
     conversations: [],
@@ -110,6 +161,7 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 interface SessionPayload {
   sub: string;
   email: string;
+  displayName?: string;
   exp: number;
 }
 
@@ -117,6 +169,7 @@ export function createSessionToken(user: PreviewUser): string {
   const payload: SessionPayload = {
     sub: user.id,
     email: user.email,
+    displayName: user.displayName,
     exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
   };
   const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
@@ -128,6 +181,7 @@ export function createSessionToken(user: PreviewUser): string {
 }
 
 export function verifySessionToken(token: string): PreviewUser | null {
+  syncStoreFromDisk();
   try {
     const parts = token.split(".");
     if (parts.length !== 2) return null;
@@ -147,7 +201,15 @@ export function verifySessionToken(token: string): PreviewUser | null {
     if (!payload.sub || !payload.exp || Date.now() > payload.exp) {
       return null;
     }
-    return memoryStore.users.find((u) => u.id === payload.sub) ?? null;
+    const existing = memoryStore.users.find((u) => u.id === payload.sub);
+    if (existing) return existing;
+    return {
+      id: payload.sub,
+      email: payload.email,
+      displayName: payload.displayName || payload.email.split("@")[0] || "Averon User",
+      passwordHash: "",
+      createdAt: "",
+    };
   } catch {
     return null;
   }
@@ -158,6 +220,7 @@ export function registerPreviewUser(
   password: string,
   displayName: string
 ): { user?: PreviewUser; error?: string } {
+  syncStoreFromDisk();
   const normalized = email.trim().toLowerCase();
   if (memoryStore.users.some((u) => u.email === normalized)) {
     return { error: "An account with this email already exists." };
@@ -178,6 +241,7 @@ export function authenticatePreviewUser(
   email: string,
   password: string
 ): PreviewUser | null {
+  syncStoreFromDisk();
   const normalized = email.trim().toLowerCase();
   const user = memoryStore.users.find((u) => u.email === normalized);
   if (!user) return null;
@@ -197,6 +261,7 @@ export function updatePreviewUserProfile(
 }
 
 export function listPreviewConversations(userId: string): PreviewConversation[] {
+  syncStoreFromDisk();
   return memoryStore.conversations
     .filter((c) => c.userId === userId)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -207,6 +272,7 @@ export function createPreviewConversation(
   title: string,
   model: string
 ): PreviewConversation {
+  syncStoreFromDisk();
   const now = new Date().toISOString();
   const conversation: PreviewConversation = {
     id: crypto.randomUUID(),
@@ -225,6 +291,7 @@ export function getPreviewConversation(
   userId: string,
   conversationId: string
 ): PreviewConversation | null {
+  syncStoreFromDisk();
   return (
     memoryStore.conversations.find(
       (c) => c.id === conversationId && c.userId === userId
@@ -349,6 +416,7 @@ export function checkAndIncrementDailyQuota(
   userId: string,
   maxDailyRequests = 120
 ): { allowed: boolean; count: number; limit: number } {
+  syncStoreFromDisk();
   const day = new Date().toISOString().slice(0, 10);
   const key = `${userId}_${day}`;
   const current = memoryStore.dailyUsage[key] ?? 0;

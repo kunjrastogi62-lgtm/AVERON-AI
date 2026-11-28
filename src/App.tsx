@@ -16,15 +16,22 @@ const LegalPages = lazy(() =>
 import {
   extractSupabaseProfile,
   fetchHealthStatus,
-  getCurrentUser,
+  restoreAuthSession,
+  setAuthoritativeMode,
   signOutUser,
+  subscribeToAuthInvalidation,
 } from "./lib/averonApi";
 import {
   configureRuntimeSupabase,
   getSupabaseClient,
   isSupabaseClientConfigured,
 } from "./lib/supabase";
-import type { AppRoute, PersistenceMode, UserProfile } from "./types/averon";
+import type {
+  AppRoute,
+  AuthStatus,
+  PersistenceMode,
+  UserProfile,
+} from "./types/averon";
 
 const VALID_ROUTES = new Set<AppRoute>([
   "/",
@@ -63,13 +70,30 @@ function readOAuthErrorFromUrl(): string | null {
   return errorDesc || "Authentication callback failed. Please try again.";
 }
 
+function cleanOAuthCallbackParams(): void {
+  const searchParams = new URLSearchParams(window.location.search);
+  const hasOAuthQuery =
+    searchParams.has("code") ||
+    searchParams.has("state") ||
+    searchParams.has("error") ||
+    searchParams.has("error_description");
+  const hasOAuthHash =
+    window.location.hash.includes("access_token=") ||
+    window.location.hash.includes("error=");
+
+  if (hasOAuthQuery || hasOAuthHash) {
+    const cleanPath = normalizePath(window.location.pathname);
+    window.history.replaceState({}, "", cleanPath);
+  }
+}
+
 export default function App() {
   const [route, setRoute] = useState<AppRoute>(() =>
     normalizePath(window.location.pathname)
   );
   const [intendedRoute, setIntendedRoute] = useState<AppRoute>("/chat");
   const [user, setUser] = useState<UserProfile | null>(null);
-  const [authChecked, setAuthChecked] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatus>("initializing");
   const [oauthError, setOauthError] = useState<string | null>(null);
   const [configWarning, setConfigWarning] = useState<string | null>(null);
   const [model, setModel] = useState("gemini-4-hydrogen");
@@ -89,6 +113,17 @@ export default function App() {
     });
   }, []);
 
+  const handleSessionExpired = useCallback(
+    (reason = "Your session has expired. Please sign in again.") => {
+      setUser(null);
+      setAuthStatus("unauthenticated");
+      setOauthError(reason);
+      setIntendedRoute("/chat");
+      navigate("/auth", true);
+    },
+    [navigate]
+  );
+
   useEffect(() => {
     const onPopState = () => {
       setRoute(normalizePath(window.location.pathname));
@@ -107,6 +142,10 @@ export default function App() {
 
     let active = true;
     let unsubscribeAuth: (() => void) | undefined;
+    const unsubscribeInvalidation = subscribeToAuthInvalidation((reason) => {
+      if (!active) return;
+      handleSessionExpired(reason);
+    });
 
     (async () => {
       const health = await fetchHealthStatus();
@@ -120,68 +159,105 @@ export default function App() {
       }
 
       const clientReady = isSupabaseClientConfigured();
-      setModel(health.model);
-      setMode(clientReady ? "supabase" : health.mode);
+      let resolvedMode: PersistenceMode;
+      let warning: string | null = null;
 
-      if (health.mode === "supabase" && !clientReady) {
-        setConfigWarning(
-          "Server is in Supabase mode, but VITE_SUPABASE_URL or a safe public VITE_SUPABASE_PUBLISHABLE_KEY is missing on the client."
-        );
-      } else if (health.mode === "preview" && clientReady) {
-        setConfigWarning(
-          "Client has Supabase configured, but server SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY is missing."
-        );
+      if (clientReady && (health.mode === "supabase" || !health.ok)) {
+        resolvedMode = "supabase";
+      } else if (health.mode === "supabase" && !clientReady) {
+        resolvedMode = "unconfigured";
+        warning =
+          "Server is in Supabase mode, but public Supabase client credentials are missing or invalid.";
+      } else if (clientReady && health.mode === "preview") {
+        resolvedMode = "unconfigured";
+        warning =
+          "Client has Supabase configured, but server SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY is missing.";
+      } else if (health.mode === "unconfigured") {
+        resolvedMode = "unconfigured";
+        warning =
+          "Authentication is not configured. Please contact the application administrator.";
       } else {
-        setConfigWarning(null);
+        resolvedMode = "preview";
       }
+
+      setAuthoritativeMode(resolvedMode);
+      setModel(health.model);
+      setMode(resolvedMode);
+      setConfigWarning(warning);
 
       const sb = getSupabaseClient();
       if (sb && clientReady) {
         const { data: sub } = sb.auth.onAuthStateChange((event, session) => {
+          if (!active) return;
           if (event === "PASSWORD_RECOVERY") {
+            if (session?.user) {
+              setUser(extractSupabaseProfile(session.user));
+              setAuthStatus("authenticated");
+            }
             navigate("/auth/reset", true);
             return;
           }
           if (event === "SIGNED_OUT") {
             setUser(null);
+            setAuthStatus("unauthenticated");
             return;
           }
           if (
-            (event === "SIGNED_IN" || event === "TOKEN_REFRESHED") &&
+            (event === "INITIAL_SESSION" ||
+              event === "SIGNED_IN" ||
+              event === "TOKEN_REFRESHED" ||
+              event === "USER_UPDATED") &&
             session?.user
           ) {
             setUser(extractSupabaseProfile(session.user));
+            setAuthStatus("authenticated");
             setOauthError(null);
+            cleanOAuthCallbackParams();
           }
         });
         unsubscribeAuth = () => sub.subscription.unsubscribe();
       }
 
-      const currentUser = await getCurrentUser();
+      const restored = await restoreAuthSession();
       if (!active) return;
-      setUser(currentUser);
-      setAuthChecked(true);
+
+      cleanOAuthCallbackParams();
+      setUser(restored.user);
+      setAuthStatus(restored.status);
+      if (
+        restored.status === "unauthenticated" &&
+        restored.error &&
+        normalizePath(window.location.pathname) === "/chat"
+      ) {
+        setOauthError(restored.error);
+      }
     })();
 
     return () => {
       active = false;
       unsubscribeAuth?.();
+      unsubscribeInvalidation();
     };
-  }, [navigate]);
+  }, [handleSessionExpired, navigate]);
 
   useEffect(() => {
-    if (!authChecked) return;
-    if (route === "/chat" && !user) {
-      setIntendedRoute("/chat");
-      navigate("/auth", true);
-    } else if (route === "/auth" && user) {
-      navigate(intendedRoute, true);
+    if (authStatus === "initializing" || authStatus === "refreshing") return;
+    if (authStatus === "unauthenticated" || !user) {
+      if (route === "/chat") {
+        setIntendedRoute("/chat");
+        navigate("/auth", true);
+      }
+      return;
     }
-  }, [authChecked, route, user, intendedRoute, navigate]);
+
+    if (route === "/auth" && user) {
+      navigate(intendedRoute || "/chat", true);
+    }
+  }, [authStatus, route, user, intendedRoute, navigate]);
 
   const handleGetStarted = () => {
     setIntendedRoute("/chat");
-    if (user) {
+    if (user && authStatus !== "unauthenticated") {
       navigate("/chat");
     } else {
       navigate("/auth");
@@ -191,14 +267,33 @@ export default function App() {
   const handleAuthSuccess = (authenticatedUser: UserProfile) => {
     setOauthError(null);
     setUser(authenticatedUser);
+    setAuthStatus("authenticated");
     navigate(intendedRoute || "/chat", true);
   };
 
   const handleSignOut = async () => {
     await signOutUser();
     setUser(null);
+    setAuthStatus("unauthenticated");
+    setOauthError(null);
     navigate("/", true);
   };
+
+  const isAuthRoute = route === "/auth" || route === "/auth/reset";
+  const isWaitingForSession =
+    (authStatus === "initializing" || authStatus === "refreshing") &&
+    (isAuthRoute || route === "/chat");
+
+  const spinnerOverlay = (
+    <div
+      aria-busy="true"
+      aria-label="Restoring session"
+      className="relative z-10 flex min-h-[100dvh] flex-col items-center justify-center gap-3 bg-transparent"
+    >
+      <div className="h-6 w-6 animate-spin rounded-full border-2 border-slate-600 border-t-sky-400" />
+      <p className="text-xs tracking-wide text-slate-400">Verifying session...</p>
+    </div>
+  );
 
   return (
     <div className="relative min-h-[100dvh] bg-[#06080D] text-[#F1F5F9]">
@@ -212,42 +307,44 @@ export default function App() {
         />
       )}
 
-      <Suspense
-        fallback={
-          <div
-            aria-busy="true"
-            className="relative z-10 flex min-h-[100dvh] items-center justify-center bg-transparent"
-          >
-            <div className="h-6 w-6 animate-spin rounded-full border-2 border-slate-600 border-t-sky-400" />
-          </div>
-        }
-      >
-        {(route === "/auth" || route === "/auth/reset") && (
-          <AuthView
-            initialTab={route === "/auth/reset" ? "reset" : "signin"}
-            mode={mode}
-            externalError={oauthError}
-            configWarning={configWarning}
-            onSuccess={handleAuthSuccess}
-            onNavigate={(r) => navigate(r)}
-          />
-        )}
+      {isWaitingForSession ? (
+        spinnerOverlay
+      ) : (
+        <Suspense fallback={spinnerOverlay}>
+          {isAuthRoute && (
+            <AuthView
+              initialTab={route === "/auth/reset" ? "reset" : "signin"}
+              mode={mode}
+              externalError={oauthError}
+              configWarning={configWarning}
+              onSuccess={handleAuthSuccess}
+              onNavigate={(r) => navigate(r)}
+            />
+          )}
 
-        {route === "/chat" && user && (
-          <ChatWorkspace
-            user={user}
-            model={model}
-            mode={mode}
-            onUserUpdated={setUser}
-            onSignOut={handleSignOut}
-            onNavigate={(r) => navigate(r)}
-          />
-        )}
+          {route === "/chat" &&
+            user &&
+            (authStatus === "authenticated" ||
+              authStatus === "temporarily_unavailable") && (
+              <ChatWorkspace
+                user={user}
+                model={model}
+                mode={mode}
+                authStatus={authStatus}
+                onUserUpdated={setUser}
+                onSessionExpired={handleSessionExpired}
+                onSignOut={handleSignOut}
+                onNavigate={(r) => navigate(r)}
+              />
+            )}
 
-        {(route === "/privacy" || route === "/terms" || route === "/cookies") && (
-          <LegalPages route={route} onNavigate={(r) => navigate(r)} />
-        )}
-      </Suspense>
+          {(route === "/privacy" ||
+            route === "/terms" ||
+            route === "/cookies") && (
+            <LegalPages route={route} onNavigate={(r) => navigate(r)} />
+          )}
+        </Suspense>
+      )}
     </div>
   );
 }

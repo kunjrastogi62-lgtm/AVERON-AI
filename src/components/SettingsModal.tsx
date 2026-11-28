@@ -151,7 +151,11 @@ export function SettingsModal({
           <div className="flex items-center justify-between">
             <span className="text-slate-400">Storage Mode</span>
             <span className="text-slate-200">
-              {mode === "supabase" ? "Supabase PostgreSQL" : "Local Preview Store"}
+              {mode === "supabase"
+                ? "Supabase PostgreSQL"
+                : mode === "preview"
+                  ? "Local Preview Store"
+                  : "Unconfigured"}
             </span>
           </div>
           <p className="pt-1 leading-relaxed text-slate-400">

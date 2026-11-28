@@ -393,4 +393,93 @@ describe("Averon AI Serverless API & Security Verification", () => {
     expect(loginRes.statusCode).toBe(400);
     expect(loginRes.getBodyJson<{ error: string }>().error).toContain("Supabase Auth");
   });
+
+  it("authenticates preview login via Set-Cookie on subsequent /api/auth/me and clears on logout", async () => {
+    const regRes = createMockRes();
+    await previewHandler(
+      createMockReq({
+        method: "POST",
+        url: "/api/auth/register",
+        body: {
+          email: "cookie@averon.test",
+          password: "StrongPassword123!",
+          displayName: "Cookie User",
+        },
+      }),
+      regRes
+    );
+    expect(regRes.statusCode).toBe(201);
+
+    const loginRes = createMockRes();
+    await previewHandler(
+      createMockReq({
+        method: "POST",
+        url: "/api/auth/login",
+        body: {
+          email: "cookie@averon.test",
+          password: "StrongPassword123!",
+        },
+      }),
+      loginRes
+    );
+    expect(loginRes.statusCode).toBe(200);
+    const rawCookie = loginRes.getHeaders()["set-cookie"];
+    const setCookieHeader = Array.isArray(rawCookie)
+      ? (rawCookie[0] ?? "")
+      : String(rawCookie ?? "");
+    expect(setCookieHeader).toContain("averon_session=");
+    const cookiePair = setCookieHeader.split(";")[0];
+
+    const meRes = createMockRes();
+    await authMeHandler(
+      createMockReq({
+        method: "GET",
+        url: "/api/auth/me",
+        headers: { cookie: cookiePair },
+      }),
+      meRes
+    );
+    expect(meRes.statusCode).toBe(200);
+    expect(meRes.getBodyJson<{ user: { email: string } }>().user.email).toBe(
+      "cookie@averon.test"
+    );
+
+    const logoutRes = createMockRes();
+    await previewHandler(
+      createMockReq({ method: "POST", url: "/api/auth/logout" }),
+      logoutRes
+    );
+    expect(logoutRes.statusCode).toBe(200);
+    expect(logoutRes.getHeaders()["set-cookie"]).toContain("Max-Age=0");
+  });
+
+  it("reports unconfigured mode on Vercel when Supabase and ALLOW_PREVIEW_AUTH are missing", async () => {
+    const origVercel = process.env.VERCEL;
+    const origAllowPreview = process.env.ALLOW_PREVIEW_AUTH;
+    try {
+      process.env.VERCEL = "1";
+      delete process.env.ALLOW_PREVIEW_AUTH;
+
+      const healthRes = createMockRes();
+      healthHandler(createMockReq({ method: "GET", url: "/api/health" }), healthRes);
+      expect(healthRes.getBodyJson<{ mode: string }>().mode).toBe("unconfigured");
+
+      const loginRes = createMockRes();
+      await previewHandler(
+        createMockReq({
+          method: "POST",
+          url: "/api/auth/login",
+          body: { email: "a@b.com", password: "password123" },
+        }),
+        loginRes
+      );
+      expect(loginRes.statusCode).toBe(503);
+    } finally {
+      if (origVercel !== undefined) process.env.VERCEL = origVercel;
+      else delete process.env.VERCEL;
+      if (origAllowPreview !== undefined)
+        process.env.ALLOW_PREVIEW_AUTH = origAllowPreview;
+      else delete process.env.ALLOW_PREVIEW_AUTH;
+    }
+  });
 });

@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "http";
 import { z } from "zod";
 import {
   getHealthPayload,
+  isPreviewAuthAllowed,
   isSupabaseServerConfigured,
   verifyAuthenticatedUser,
 } from "./chatCore.ts";
@@ -230,6 +231,13 @@ export async function handlePreviewRouter(
       });
       return true;
     }
+    if (!isPreviewAuthAllowed()) {
+      sendJson(res, 503, {
+        error:
+          "Authentication is not configured. Please contact the application administrator.",
+      });
+      return true;
+    }
     const parsed = registerSchema.safeParse(rawBody);
     if (!parsed.success) {
       sendJson(res, 400, {
@@ -266,6 +274,13 @@ export async function handlePreviewRouter(
       sendJson(res, 400, {
         error:
           "Server is configured for Supabase Auth. Ensure VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY are also set on the client.",
+      });
+      return true;
+    }
+    if (!isPreviewAuthAllowed()) {
+      sendJson(res, 503, {
+        error:
+          "Authentication is not configured. Please contact the application administrator.",
       });
       return true;
     }

@@ -1,8 +1,10 @@
 import type {
+  AuthStatus,
   ChatAttachment,
   ChatMessage,
   Conversation,
   HealthStatus,
+  PersistenceMode,
   UserProfile,
 } from "../types/averon";
 import {
@@ -10,11 +12,98 @@ import {
   isSupabaseClientConfigured,
 } from "./supabase";
 
-// Held strictly in JS memory (never written to localStorage or sessionStorage)
+// Held strictly in JS memory for preview mode (never written to localStorage or sessionStorage)
 let inMemoryToken: string | null = null;
+let authoritativeMode: PersistenceMode | null = null;
+let lastApiNotice: string | null = null;
+const authInvalidationListeners = new Set<(reason: string) => void>();
 
 export function setMemoryAccessToken(token: string | null): void {
   inMemoryToken = token;
+}
+
+export function setAuthoritativeMode(mode: PersistenceMode | null): void {
+  authoritativeMode = mode;
+}
+
+export function getAuthoritativeMode(): PersistenceMode {
+  if (isSupabaseClientConfigured()) return "supabase";
+  if (authoritativeMode) return authoritativeMode;
+  return "preview";
+}
+
+export function getLastApiNotice(): string | null {
+  return lastApiNotice;
+}
+
+export function clearLastApiNotice(): void {
+  lastApiNotice = null;
+}
+
+export function subscribeToAuthInvalidation(
+  listener: (reason: string) => void
+): () => void {
+  authInvalidationListeners.add(listener);
+  return () => {
+    authInvalidationListeners.delete(listener);
+  };
+}
+
+function notifyAuthExpired(
+  reason = "Your session has expired. Please sign in again."
+): void {
+  setMemoryAccessToken(null);
+  for (const listener of authInvalidationListeners) {
+    listener(reason);
+  }
+}
+
+function isTransientNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const maybe = err as { status?: number; message?: string; name?: string };
+  if (typeof maybe.status === "number") {
+    if (maybe.status === 401 || maybe.status === 403 || maybe.status === 400) {
+      return false;
+    }
+    if (maybe.status >= 500 || maybe.status === 0) {
+      return true;
+    }
+  }
+  const msg = (maybe.message ?? "").toLowerCase();
+  return (
+    msg.includes("failed to fetch") ||
+    msg.includes("network") ||
+    msg.includes("fetch") ||
+    msg.includes("timeout") ||
+    msg.includes("econnrefused") ||
+    maybe.name === "AuthRetryableFetchError"
+  );
+}
+
+function handleSupabaseDbError(error: {
+  code?: string;
+  message?: string;
+  status?: number;
+} | null): void {
+  if (!error) return;
+  const msg = error.message ?? "";
+  if (
+    error.code === "PGRST205" ||
+    msg.includes("schema cache") ||
+    msg.includes("does not exist")
+  ) {
+    lastApiNotice =
+      "Supabase database tables have not been created yet. Run the SQL migration in supabase/migrations/20261128000001_init_averon_schema.sql in your Supabase Dashboard.";
+    return;
+  }
+  if (
+    error.status === 401 ||
+    error.code === "PGRST301" ||
+    msg.toLowerCase().includes("jwt expired") ||
+    msg.toLowerCase().includes("invalid jwt")
+  ) {
+    notifyAuthExpired("Your session has expired. Please sign in again.");
+  }
 }
 
 async function safeReadJson<T>(
@@ -46,10 +135,10 @@ async function safeReadJson<T>(
 
 function formatHttpFallbackError(status: number, defaultMsg: string): string {
   if (status === 400) return defaultMsg;
-  if (status === 401) return "Authentication required or session expired.";
-  if (status === 403) return "Access denied by server origin or security policy.";
+  if (status === 401) return "Your session has expired. Please sign in again.";
+  if (status === 403) return "You do not have permission to perform this action.";
   if (status === 404) return "Requested API route or resource was not found (404).";
-  if (status === 429) return "Too many requests. Please wait a moment and try again.";
+  if (status === 429) return "Too many requests. Please try again later.";
   if (status >= 500) return "Server error while processing request. Please try again.";
   return defaultMsg;
 }
@@ -77,26 +166,64 @@ function mapSupabaseAuthError(message: string): {
   if (lower.includes("failed to fetch") || lower.includes("network")) {
     return {
       message:
-        "Unable to reach Supabase authentication. Check your connection and VITE_SUPABASE_URL.",
+        "Unable to contact the authentication service. Check your connection and try again.",
     };
   }
   return { message };
 }
 
-async function getAuthHeaders(): Promise<Record<string, string>> {
+export async function getValidAccessToken(
+  forceRefresh = false
+): Promise<string | null> {
+  const sb = getSupabaseClient();
+  if (sb && isSupabaseClientConfigured()) {
+    try {
+      if (forceRefresh) {
+        const { data, error } = await sb.auth.refreshSession();
+        if (error) return null;
+        return data.session?.access_token ?? null;
+      }
+
+      const { data, error } = await sb.auth.getSession();
+      if (error || !data.session) {
+        return null;
+      }
+
+      const expiresAtMs = data.session.expires_at
+        ? data.session.expires_at * 1000
+        : null;
+      const isNearExpiry =
+        expiresAtMs !== null && expiresAtMs - Date.now() < 60_000;
+
+      if (isNearExpiry) {
+        const { data: refreshed, error: refreshErr } =
+          await sb.auth.refreshSession();
+        if (!refreshErr && refreshed.session?.access_token) {
+          return refreshed.session.access_token;
+        }
+        if (refreshErr && !isTransientNetworkError(refreshErr)) {
+          return null;
+        }
+      }
+
+      return data.session.access_token ?? null;
+    } catch {
+      return null;
+    }
+  }
+  return inMemoryToken;
+}
+
+async function getAuthHeaders(
+  forceRefresh = false
+): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "X-Requested-With": "XMLHttpRequest",
   };
-  const sb = getSupabaseClient();
-  if (sb && isSupabaseClientConfigured()) {
-    const { data } = await sb.auth.getSession();
-    const token = data.session?.access_token;
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
-  } else if (inMemoryToken) {
-    headers.Authorization = `Bearer ${inMemoryToken}`;
+  const token = await getValidAccessToken(forceRefresh);
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
   return headers;
 }
@@ -135,7 +262,7 @@ export async function fetchHealthStatus(): Promise<HealthStatus> {
   } catch {
     return {
       ok: false,
-      mode: configured ? "supabase" : "preview",
+      mode: configured ? "supabase" : "unconfigured",
       supabaseConfigured: configured,
       model: "gemini-4-hydrogen",
       geminiConfigured: false,
@@ -143,18 +270,131 @@ export async function fetchHealthStatus(): Promise<HealthStatus> {
   }
 }
 
-export async function getCurrentUser(): Promise<UserProfile | null> {
+export interface RestoreSessionResult {
+  status: AuthStatus;
+  user: UserProfile | null;
+  error?: string;
+}
+
+export async function restoreAuthSession(): Promise<RestoreSessionResult> {
+  const mode = getAuthoritativeMode();
+  if (mode === "unconfigured") {
+    return {
+      status: "unauthenticated",
+      user: null,
+      error:
+        "Authentication is not configured. Please contact the application administrator.",
+    };
+  }
+
   const sb = getSupabaseClient();
   if (sb && isSupabaseClientConfigured()) {
-    const { data: sessionData } = await sb.auth.getSession();
-    if (!sessionData.session) {
-      return null;
+    try {
+      const { data: sessionData, error: sessionErr } =
+        await sb.auth.getSession();
+      if (sessionErr) {
+        if (isTransientNetworkError(sessionErr)) {
+          return {
+            status: "temporarily_unavailable",
+            user: null,
+            error:
+              "Unable to contact the authentication service. Check your connection and try again.",
+          };
+        }
+        return { status: "unauthenticated", user: null };
+      }
+
+      if (!sessionData.session) {
+        return { status: "unauthenticated", user: null };
+      }
+
+      let activeSession = sessionData.session;
+      const expiresAtMs = activeSession.expires_at
+        ? activeSession.expires_at * 1000
+        : null;
+      let refreshedAlready = false;
+
+      if (expiresAtMs !== null && expiresAtMs - Date.now() < 60_000) {
+        refreshedAlready = true;
+        const { data: refreshed, error: refreshErr } =
+          await sb.auth.refreshSession();
+        if (refreshErr) {
+          if (isTransientNetworkError(refreshErr)) {
+            return {
+              status: "temporarily_unavailable",
+              user: extractSupabaseProfile(activeSession.user),
+              error:
+                "Unable to contact the authentication service. Check your connection and try again.",
+            };
+          }
+          return {
+            status: "unauthenticated",
+            user: null,
+            error: "Your session has expired. Please sign in again.",
+          };
+        }
+        if (!refreshed.session) {
+          return {
+            status: "unauthenticated",
+            user: null,
+            error: "Your session has expired. Please sign in again.",
+          };
+        }
+        activeSession = refreshed.session;
+      }
+
+      const { data: userData, error: userErr } = await sb.auth.getUser();
+      if (!userErr && userData.user) {
+        return {
+          status: "authenticated",
+          user: extractSupabaseProfile(userData.user),
+        };
+      }
+
+      if (userErr && isTransientNetworkError(userErr)) {
+        return {
+          status: "temporarily_unavailable",
+          user: extractSupabaseProfile(activeSession.user),
+          error:
+            "Unable to contact the authentication service. Check your connection and try again.",
+        };
+      }
+
+      if (!refreshedAlready) {
+        const { data: retryRefresh, error: retryErr } =
+          await sb.auth.refreshSession();
+        if (!retryErr && retryRefresh.session?.user) {
+          return {
+            status: "authenticated",
+            user: extractSupabaseProfile(retryRefresh.session.user),
+          };
+        }
+        if (retryErr && isTransientNetworkError(retryErr)) {
+          return {
+            status: "temporarily_unavailable",
+            user: extractSupabaseProfile(activeSession.user),
+            error:
+              "Unable to contact the authentication service. Check your connection and try again.",
+          };
+        }
+      }
+
+      return {
+        status: "unauthenticated",
+        user: null,
+        error: "Your session has expired. Please sign in again.",
+      };
+    } catch (err) {
+      if (isTransientNetworkError(err)) {
+        return {
+          status: "temporarily_unavailable",
+          user: null,
+          error:
+            "Unable to contact the authentication service. Check your connection and try again.",
+        };
+      }
+      return { status: "unauthenticated", user: null };
     }
-    const { data, error } = await sb.auth.getUser();
-    if (error || !data.user) {
-      return null;
-    }
-    return extractSupabaseProfile(data.user);
   }
 
   try {
@@ -162,13 +402,33 @@ export async function getCurrentUser(): Promise<UserProfile | null> {
       credentials: "include",
       headers: await getAuthHeaders(),
     });
-    if (res.status === 401) return null;
+    if (res.status === 401 || res.status === 403) {
+      setMemoryAccessToken(null);
+      return { status: "unauthenticated", user: null };
+    }
     const parsed = await safeReadJson<{ user?: UserProfile }>(res);
-    if (!res.ok || !parsed.ok || !parsed.data.user) return null;
-    return parsed.data.user;
+    if (!res.ok || !parsed.ok || !parsed.data.user) {
+      return {
+        status: "temporarily_unavailable",
+        user: null,
+        error:
+          "Unable to contact the authentication service. Check your connection and try again.",
+      };
+    }
+    return { status: "authenticated", user: parsed.data.user };
   } catch {
-    return null;
+    return {
+      status: "temporarily_unavailable",
+      user: null,
+      error:
+        "Unable to contact the authentication service. Check your connection and try again.",
+    };
   }
+}
+
+export async function getCurrentUser(): Promise<UserProfile | null> {
+  const result = await restoreAuthSession();
+  return result.user;
 }
 
 export async function signInUser(
@@ -179,6 +439,14 @@ export async function signInUser(
   error?: string;
   unverifiedEmail?: boolean;
 }> {
+  const mode = getAuthoritativeMode();
+  if (mode === "unconfigured") {
+    return {
+      error:
+        "Authentication is not configured. Please contact the application administrator.",
+    };
+  }
+
   const sb = getSupabaseClient();
   if (sb && isSupabaseClientConfigured()) {
     try {
@@ -187,14 +455,19 @@ export async function signInUser(
         password,
       });
       if (error || !data.user) {
-        const mapped = mapSupabaseAuthError(error?.message ?? "Unable to sign in.");
-        return { error: mapped.message, unverifiedEmail: mapped.unverifiedEmail };
+        const mapped = mapSupabaseAuthError(
+          error?.message ?? "Unable to sign in."
+        );
+        return {
+          error: mapped.message,
+          unverifiedEmail: mapped.unverifiedEmail,
+        };
       }
       return { user: extractSupabaseProfile(data.user) };
     } catch {
       return {
         error:
-          "Unable to reach Supabase authentication. Check your network and Supabase URL.",
+          "Unable to contact the authentication service. Check your connection and try again.",
       };
     }
   }
@@ -227,7 +500,8 @@ export async function signInUser(
     return { user: parsed.data.user };
   } catch {
     return {
-      error: "Could not reach the backend authentication endpoint. Ensure the server is running.",
+      error:
+        "Unable to contact the authentication service. Check your connection and try again.",
     };
   }
 }
@@ -241,6 +515,14 @@ export async function registerUser(
   requiresEmailVerification?: boolean;
   error?: string;
 }> {
+  const mode = getAuthoritativeMode();
+  if (mode === "unconfigured") {
+    return {
+      error:
+        "Authentication is not configured. Please contact the application administrator.",
+    };
+  }
+
   const sb = getSupabaseClient();
   if (sb && isSupabaseClientConfigured()) {
     try {
@@ -248,14 +530,15 @@ export async function registerUser(
         email: email.trim(),
         password,
         options: {
-          data: { display_name: displayName.trim() || email.trim().split("@")[0] },
+          data: {
+            display_name: displayName.trim() || email.trim().split("@")[0],
+          },
           emailRedirectTo: `${window.location.origin}/auth`,
         },
       });
       if (error) {
         return { error: mapSupabaseAuthError(error.message).message };
       }
-      // Supabase returns empty identities array for duplicate emails when email confirmation is on
       if (
         data.user &&
         Array.isArray(data.user.identities) &&
@@ -276,7 +559,7 @@ export async function registerUser(
     } catch {
       return {
         error:
-          "Unable to reach Supabase authentication. Check your network and Supabase URL.",
+          "Unable to contact the authentication service. Check your connection and try again.",
       };
     }
   }
@@ -313,7 +596,8 @@ export async function registerUser(
     return { user: parsed.data.user };
   } catch {
     return {
-      error: "Could not reach the backend registration endpoint. Ensure the server is running.",
+      error:
+        "Unable to contact the authentication service. Check your connection and try again.",
     };
   }
 }
@@ -345,6 +629,12 @@ export async function resendVerificationEmail(
 }
 
 export async function signInWithGoogle(): Promise<{ error?: string }> {
+  if (getAuthoritativeMode() === "unconfigured") {
+    return {
+      error:
+        "Authentication is not configured. Please contact the application administrator.",
+    };
+  }
   const sb = getSupabaseClient();
   if (!sb || !isSupabaseClientConfigured()) {
     return {
@@ -376,6 +666,13 @@ export async function signInWithGoogle(): Promise<{ error?: string }> {
 export async function requestPasswordRecovery(
   email: string
 ): Promise<{ ok: boolean; message: string }> {
+  if (getAuthoritativeMode() === "unconfigured") {
+    return {
+      ok: false,
+      message:
+        "Authentication is not configured. Please contact the application administrator.",
+    };
+  }
   const sb = getSupabaseClient();
   if (sb && isSupabaseClientConfigured()) {
     const { error } = await sb.auth.resetPasswordForEmail(email.trim(), {
@@ -425,10 +722,11 @@ export async function updateDisplayName(
     if (error || !data.user) {
       return { error: error?.message ?? "Unable to update profile." };
     }
-    await sb
+    const { error: profileErr } = await sb
       .from("profiles")
       .update({ display_name: displayName.trim() })
       .eq("id", userId);
+    handleSupabaseDbError(profileErr);
     return { user: extractSupabaseProfile(data.user) };
   }
 
@@ -439,6 +737,9 @@ export async function updateDisplayName(
       headers: await getAuthHeaders(),
       body: JSON.stringify({ displayName: displayName.trim() }),
     });
+    if (res.status === 401) {
+      notifyAuthExpired("Your session has expired. Please sign in again.");
+    }
     const parsed = await safeReadJson<{ user?: UserProfile; error?: string }>(res);
     if (!parsed.ok) return { error: parsed.error };
     if (!res.ok || !parsed.data.user) {
@@ -456,6 +757,7 @@ export async function updateDisplayName(
 
 export async function signOutUser(): Promise<void> {
   setMemoryAccessToken(null);
+  clearLastApiNotice();
   const sb = getSupabaseClient();
   if (sb && isSupabaseClientConfigured()) {
     await sb.auth.signOut();
@@ -473,6 +775,8 @@ export async function signOutUser(): Promise<void> {
 }
 
 export async function listConversations(userId: string): Promise<Conversation[]> {
+  if (getAuthoritativeMode() === "unconfigured") return [];
+
   const sb = getSupabaseClient();
   if (sb && isSupabaseClientConfigured()) {
     const { data, error } = await sb
@@ -480,6 +784,7 @@ export async function listConversations(userId: string): Promise<Conversation[]>
       .select("id, user_id, title, model, created_at, updated_at")
       .eq("user_id", userId)
       .order("updated_at", { ascending: false });
+    handleSupabaseDbError(error);
     if (error || !data) return [];
     return data.map((row) => ({
       id: row.id,
@@ -495,6 +800,10 @@ export async function listConversations(userId: string): Promise<Conversation[]>
     credentials: "include",
     headers: await getAuthHeaders(),
   });
+  if (res.status === 401) {
+    notifyAuthExpired("Your session has expired. Please sign in again.");
+    return [];
+  }
   if (!res.ok) return [];
   const parsed = await safeReadJson<{ conversations: Conversation[] }>(res);
   return parsed.ok ? parsed.data.conversations : [];
@@ -505,6 +814,8 @@ export async function createConversation(
   title: string,
   model: string
 ): Promise<Conversation | null> {
+  if (getAuthoritativeMode() === "unconfigured") return null;
+
   const sb = getSupabaseClient();
   if (sb && isSupabaseClientConfigured()) {
     const { data, error } = await sb
@@ -512,6 +823,7 @@ export async function createConversation(
       .insert({ user_id: userId, title, model })
       .select("id, user_id, title, model, created_at, updated_at")
       .single();
+    handleSupabaseDbError(error);
     if (error || !data) return null;
     return {
       id: data.id,
@@ -529,6 +841,10 @@ export async function createConversation(
     headers: await getAuthHeaders(),
     body: JSON.stringify({ title, model }),
   });
+  if (res.status === 401) {
+    notifyAuthExpired("Your session has expired. Please sign in again.");
+    return null;
+  }
   if (!res.ok) return null;
   const parsed = await safeReadJson<{ conversation: Conversation }>(res);
   return parsed.ok ? parsed.data.conversation : null;
@@ -546,6 +862,7 @@ export async function renameConversation(
       .eq("id", conversationId)
       .select("id, user_id, title, model, created_at, updated_at")
       .single();
+    handleSupabaseDbError(error);
     if (error || !data) return null;
     return {
       id: data.id,
@@ -566,6 +883,10 @@ export async function renameConversation(
       body: JSON.stringify({ title: title.trim() }),
     }
   );
+  if (res.status === 401) {
+    notifyAuthExpired("Your session has expired. Please sign in again.");
+    return null;
+  }
   if (!res.ok) return null;
   const parsed = await safeReadJson<{ conversation: Conversation }>(res);
   return parsed.ok ? parsed.data.conversation : null;
@@ -578,6 +899,7 @@ export async function removeConversation(conversationId: string): Promise<boolea
       .from("conversations")
       .delete()
       .eq("id", conversationId);
+    handleSupabaseDbError(error);
     return !error;
   }
 
@@ -589,6 +911,10 @@ export async function removeConversation(conversationId: string): Promise<boolea
       headers: await getAuthHeaders(),
     }
   );
+  if (res.status === 401) {
+    notifyAuthExpired("Your session has expired. Please sign in again.");
+    return false;
+  }
   return res.ok;
 }
 
@@ -600,6 +926,7 @@ export async function listMessages(conversationId: string): Promise<ChatMessage[
       .select("id, conversation_id, role, content, status, created_at")
       .eq("conversation_id", conversationId)
       .order("created_at", { ascending: true });
+    handleSupabaseDbError(error);
     if (error || !data) return [];
     return data
       .filter((m) => m.role === "user" || m.role === "assistant")
@@ -620,6 +947,10 @@ export async function listMessages(conversationId: string): Promise<ChatMessage[
       headers: await getAuthHeaders(),
     }
   );
+  if (res.status === 401) {
+    notifyAuthExpired("Your session has expired. Please sign in again.");
+    return [];
+  }
   if (!res.ok) return [];
   const parsed = await safeReadJson<{ messages: ChatMessage[] }>(res);
   return parsed.ok ? parsed.data.messages : [];
@@ -645,12 +976,15 @@ export async function saveMessage(
       })
       .select("id, conversation_id, role, content, status, created_at")
       .single();
+    handleSupabaseDbError(error);
     if (error || !data) return null;
 
     if (role === "user") {
       const clean = content.replace(/\s+/g, " ").trim();
       const autoTitle =
-        clean.length > 48 ? `${clean.slice(0, 48)}...` : clean || "New conversation";
+        clean.length > 48
+          ? `${clean.slice(0, 48)}...`
+          : clean || "New conversation";
       await sb
         .from("conversations")
         .update({ title: autoTitle })
@@ -677,6 +1011,10 @@ export async function saveMessage(
       body: JSON.stringify({ role, content, status }),
     }
   );
+  if (res.status === 401) {
+    notifyAuthExpired("Your session has expired. Please sign in again.");
+    return null;
+  }
   if (!res.ok) return null;
   const parsed = await safeReadJson<{ message: ChatMessage }>(res);
   return parsed.ok ? parsed.data.message : null;
@@ -696,6 +1034,7 @@ export async function updateMessageContent(
       .eq("conversation_id", conversationId)
       .select("id, conversation_id, role, content, status, created_at")
       .single();
+    handleSupabaseDbError(error);
     if (error || !data) return null;
     return {
       id: data.id,
@@ -716,6 +1055,10 @@ export async function updateMessageContent(
       body: JSON.stringify({ content: content.trim() }),
     }
   );
+  if (res.status === 401) {
+    notifyAuthExpired("Your session has expired. Please sign in again.");
+    return null;
+  }
   if (!res.ok) return null;
   const parsed = await safeReadJson<{ message: ChatMessage }>(res);
   return parsed.ok ? parsed.data.message : null;
@@ -730,12 +1073,13 @@ export async function truncateMessagesFrom(
 
   const sb = getSupabaseClient();
   if (sb && isSupabaseClientConfigured()) {
-    const { data: target } = await sb
+    const { data: target, error: targetErr } = await sb
       .from("messages")
       .select("created_at")
       .eq("id", fromMessageId)
       .eq("conversation_id", conversationId)
       .maybeSingle();
+    handleSupabaseDbError(targetErr);
     if (!target) return false;
 
     const query = sb
@@ -746,6 +1090,7 @@ export async function truncateMessagesFrom(
     const { error } = inclusive
       ? await query.gte("created_at", target.created_at)
       : await query.gt("created_at", target.created_at);
+    handleSupabaseDbError(error);
     return !error;
   }
 
@@ -758,6 +1103,10 @@ export async function truncateMessagesFrom(
       body: JSON.stringify({ fromMessageId, inclusive }),
     }
   );
+  if (res.status === 401) {
+    notifyAuthExpired("Your session has expired. Please sign in again.");
+    return false;
+  }
   return res.ok;
 }
 
@@ -767,31 +1116,77 @@ export async function streamChatCompletion(params: {
   attachments?: ChatAttachment[];
   signal: AbortSignal;
   onDelta: (delta: string) => void;
-}): Promise<{ model?: string; error?: string }> {
-  const res = await fetch("/api/ai/chat", {
+}): Promise<{
+  model?: string;
+  error?: string;
+  status?: number;
+  authExpired?: boolean;
+}> {
+  const payload = JSON.stringify({
+    conversationId: params.conversationId,
+    messages: params.messages,
+    attachments: params.attachments?.map((a) => ({
+      name: a.name,
+      mimeType: a.mimeType,
+      kind: a.kind,
+      data: a.data,
+    })),
+  });
+
+  let res = await fetch("/api/ai/chat", {
     method: "POST",
     credentials: "include",
     headers: await getAuthHeaders(),
     signal: params.signal,
-    body: JSON.stringify({
-      conversationId: params.conversationId,
-      messages: params.messages,
-      attachments: params.attachments?.map((a) => ({
-        name: a.name,
-        mimeType: a.mimeType,
-        kind: a.kind,
-        data: a.data,
-      })),
-    }),
+    body: payload,
   });
+
+  if (res.status === 401 && isSupabaseClientConfigured()) {
+    const refreshedHeaders = await getAuthHeaders(true);
+    if (refreshedHeaders.Authorization) {
+      res = await fetch("/api/ai/chat", {
+        method: "POST",
+        credentials: "include",
+        headers: refreshedHeaders,
+        signal: params.signal,
+        body: payload,
+      });
+    }
+  }
 
   if (!res.ok) {
     const parsed = await safeReadJson<{ error?: string }>(res);
+    if (res.status === 401) {
+      const msg = "Your session has expired. Please sign in again.";
+      notifyAuthExpired(msg);
+      return {
+        error: msg,
+        status: 401,
+        authExpired: true,
+      };
+    }
+    if (res.status === 403) {
+      return {
+        error:
+          (parsed.ok && parsed.data.error) ||
+          "You do not have permission to perform this action.",
+        status: 403,
+      };
+    }
+    if (res.status === 429) {
+      return {
+        error:
+          (parsed.ok && parsed.data.error) ||
+          "Too many requests. Please try again later.",
+        status: 429,
+      };
+    }
     if (parsed.ok && parsed.data.error) {
-      return { error: parsed.data.error };
+      return { error: parsed.data.error, status: res.status };
     }
     return {
       error: formatHttpFallbackError(res.status, "Unable to generate response."),
+      status: res.status,
     };
   }
 
