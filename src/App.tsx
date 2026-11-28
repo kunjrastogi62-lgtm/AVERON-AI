@@ -5,11 +5,16 @@ import { ChatWorkspace } from "./components/ChatWorkspace";
 import { LegalPages } from "./components/LegalPages";
 import { WelcomeScreen } from "./components/WelcomeScreen";
 import {
+  extractSupabaseProfile,
   fetchHealthStatus,
   getCurrentUser,
   signOutUser,
 } from "./lib/averonApi";
-import { isSupabaseClientConfigured, supabase } from "./lib/supabase";
+import {
+  configureRuntimeSupabase,
+  getSupabaseClient,
+  isSupabaseClientConfigured,
+} from "./lib/supabase";
 import type { AppRoute, PersistenceMode, UserProfile } from "./types/averon";
 
 const VALID_ROUTES = new Set<AppRoute>([
@@ -29,6 +34,26 @@ function normalizePath(pathname: string): AppRoute {
   return "/";
 }
 
+function readOAuthErrorFromUrl(): string | null {
+  const searchParams = new URLSearchParams(window.location.search);
+  const hashRaw = window.location.hash.startsWith("#")
+    ? window.location.hash.slice(1)
+    : window.location.hash;
+  const hashParams = new URLSearchParams(hashRaw);
+
+  const errorCode = searchParams.get("error") || hashParams.get("error");
+  const errorDesc =
+    searchParams.get("error_description") ||
+    hashParams.get("error_description");
+
+  if (!errorCode && !errorDesc) return null;
+
+  if (errorCode === "access_denied") {
+    return "Google sign-in was cancelled before completion.";
+  }
+  return errorDesc || "Authentication callback failed. Please try again.";
+}
+
 export default function App() {
   const [route, setRoute] = useState<AppRoute>(() =>
     normalizePath(window.location.pathname)
@@ -36,9 +61,11 @@ export default function App() {
   const [intendedRoute, setIntendedRoute] = useState<AppRoute>("/chat");
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
+  const [oauthError, setOauthError] = useState<string | null>(null);
+  const [configWarning, setConfigWarning] = useState<string | null>(null);
   const [model, setModel] = useState("gemini-4-hydrogen");
   const [mode, setMode] = useState<PersistenceMode>(
-    isSupabaseClientConfigured ? "supabase" : "preview"
+    isSupabaseClientConfigured() ? "supabase" : "preview"
   );
 
   const navigate = useCallback((nextRoute: AppRoute, replace = false) => {
@@ -62,35 +89,77 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    let active = true;
-    Promise.all([fetchHealthStatus(), getCurrentUser()]).then(
-      ([health, currentUser]) => {
-        if (!active) return;
-        setModel(health.model);
-        setMode(health.mode);
-        setUser(currentUser);
-        setAuthChecked(true);
-      }
-    );
-
-    if (supabase && isSupabaseClientConfigured) {
-      const { data: sub } = supabase.auth.onAuthStateChange((event) => {
-        if (event === "PASSWORD_RECOVERY") {
-          navigate("/auth/reset", true);
-        }
-      });
-      return () => {
-        active = false;
-        sub.subscription.unsubscribe();
-      };
+    const callbackError = readOAuthErrorFromUrl();
+    if (callbackError) {
+      setOauthError(callbackError);
+      window.history.replaceState({}, "", "/auth");
+      setRoute("/auth");
     }
+
+    let active = true;
+    let unsubscribeAuth: (() => void) | undefined;
+
+    (async () => {
+      const health = await fetchHealthStatus();
+      if (!active) return;
+
+      if (health.supabasePublicConfig) {
+        configureRuntimeSupabase(
+          health.supabasePublicConfig.url,
+          health.supabasePublicConfig.publishableKey
+        );
+      }
+
+      const clientReady = isSupabaseClientConfigured();
+      setModel(health.model);
+      setMode(clientReady ? "supabase" : health.mode);
+
+      if (health.mode === "supabase" && !clientReady) {
+        setConfigWarning(
+          "Server is in Supabase mode, but VITE_SUPABASE_URL or a safe public VITE_SUPABASE_PUBLISHABLE_KEY is missing on the client."
+        );
+      } else if (health.mode === "preview" && clientReady) {
+        setConfigWarning(
+          "Client has Supabase configured, but server SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY is missing."
+        );
+      } else {
+        setConfigWarning(null);
+      }
+
+      const sb = getSupabaseClient();
+      if (sb && clientReady) {
+        const { data: sub } = sb.auth.onAuthStateChange((event, session) => {
+          if (event === "PASSWORD_RECOVERY") {
+            navigate("/auth/reset", true);
+            return;
+          }
+          if (event === "SIGNED_OUT") {
+            setUser(null);
+            return;
+          }
+          if (
+            (event === "SIGNED_IN" || event === "TOKEN_REFRESHED") &&
+            session?.user
+          ) {
+            setUser(extractSupabaseProfile(session.user));
+            setOauthError(null);
+          }
+        });
+        unsubscribeAuth = () => sub.subscription.unsubscribe();
+      }
+
+      const currentUser = await getCurrentUser();
+      if (!active) return;
+      setUser(currentUser);
+      setAuthChecked(true);
+    })();
 
     return () => {
       active = false;
+      unsubscribeAuth?.();
     };
   }, [navigate]);
 
-  // Prevent unauthorized access to /chat and prevent duplicate auth redirects
   useEffect(() => {
     if (!authChecked) return;
     if (route === "/chat" && !user) {
@@ -111,6 +180,7 @@ export default function App() {
   };
 
   const handleAuthSuccess = (authenticatedUser: UserProfile) => {
+    setOauthError(null);
     setUser(authenticatedUser);
     navigate(intendedRoute || "/chat", true);
   };
@@ -137,6 +207,8 @@ export default function App() {
         <AuthView
           initialTab={route === "/auth/reset" ? "reset" : "signin"}
           mode={mode}
+          externalError={oauthError}
+          configWarning={configWarning}
           onSuccess={handleAuthSuccess}
           onNavigate={(r) => navigate(r)}
         />

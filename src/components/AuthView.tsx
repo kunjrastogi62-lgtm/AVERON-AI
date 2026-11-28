@@ -1,9 +1,11 @@
 import { ArrowLeft, Loader2, MailCheck } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   registerUser,
   requestPasswordRecovery,
+  resendVerificationEmail,
   signInUser,
+  signInWithGoogle,
   updatePasswordFromReset,
 } from "../lib/averonApi";
 import type { AppRoute, PersistenceMode, UserProfile } from "../types/averon";
@@ -14,13 +16,28 @@ type AuthTab = "signin" | "signup" | "forgot" | "reset";
 interface AuthViewProps {
   initialTab?: AuthTab;
   mode: PersistenceMode;
+  externalError?: string | null;
+  configWarning?: string | null;
   onSuccess: (user: UserProfile) => void;
   onNavigate: (route: AppRoute) => void;
+}
+
+function GoogleIcon() {
+  return (
+    <svg className="h-4 w-4" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#EA4335"
+        d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.8-5.5 3.8-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.8 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.8 9.1-9.2 0-.6-.1-1.1-.2-1.6H12z"
+      />
+    </svg>
+  );
 }
 
 export function AuthView({
   initialTab = "signin",
   mode,
+  externalError = null,
+  configWarning = null,
   onSuccess,
   onNavigate,
 }: AuthViewProps) {
@@ -29,21 +46,66 @@ export function AuthView({
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [googleLoading, setGoogleLoading] = useState(false);
+  const [resendLoading, setResendLoading] = useState(false);
+  const [error, setError] = useState<string | null>(externalError);
   const [notice, setNotice] = useState<string | null>(null);
   const [verificationSent, setVerificationSent] = useState(false);
+  const [showResend, setShowResend] = useState(false);
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (externalError) {
+      setError(externalError);
+    }
+  }, [externalError]);
 
   const switchTab = (next: AuthTab) => {
     setTab(next);
     setError(null);
     setNotice(null);
     setVerificationSent(false);
+    setShowResend(false);
+  };
+
+  const handleGoogleSignIn = async () => {
+    setError(null);
+    setNotice(null);
+    setGoogleLoading(true);
+    try {
+      const res = await signInWithGoogle();
+      if (res.error) {
+        setError(res.error);
+      }
+    } finally {
+      setGoogleLoading(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    if (!email.trim()) {
+      setError("Enter your email address above to resend verification.");
+      return;
+    }
+    setResendLoading(true);
+    setError(null);
+    const res = await resendVerificationEmail(email);
+    setResendLoading(false);
+    if (res.ok) {
+      setNotice(res.message);
+    } else {
+      setError(res.message);
+    }
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
     setNotice(null);
+    setShowResend(false);
     setLoading(true);
 
     try {
@@ -51,6 +113,9 @@ export function AuthView({
         const res = await signInUser(email, password);
         if (res.error || !res.user) {
           setError(res.error ?? "Unable to sign in.");
+          if (res.unverifiedEmail) {
+            setShowResend(true);
+          }
           return;
         }
         onSuccess(res.user);
@@ -90,8 +155,12 @@ export function AuthView({
         }
         setNotice(res.message);
       }
-    } catch {
-      setError("Network error while contacting authentication service.");
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to complete authentication request."
+      );
     } finally {
       setLoading(false);
     }
@@ -131,39 +200,74 @@ export function AuthView({
             </p>
           </div>
 
-          {tab === "signin" || tab === "signup" ? (
+          {configWarning && (
             <div
-              role="tablist"
-              aria-label="Authentication mode"
-              className="mb-6 grid grid-cols-2 gap-1 rounded-xl border border-slate-400/12 bg-[#06080D] p-1"
+              role="alert"
+              className="mb-5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-amber-200"
             >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "signin"}
-                onClick={() => switchTab("signin")}
-                className={`min-h-[40px] rounded-lg text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#38BDF8] ${
-                  tab === "signin"
-                    ? "bg-[#161E2E] text-white"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                Sign in
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "signup"}
-                onClick={() => switchTab("signup")}
-                className={`min-h-[40px] rounded-lg text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#38BDF8] ${
-                  tab === "signup"
-                    ? "bg-[#161E2E] text-white"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                Sign up
-              </button>
+              {configWarning}
             </div>
+          )}
+
+          {tab === "signin" || tab === "signup" ? (
+            <>
+              <div
+                role="tablist"
+                aria-label="Authentication mode"
+                className="mb-5 grid grid-cols-2 gap-1 rounded-xl border border-slate-400/12 bg-[#06080D] p-1"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === "signin"}
+                  onClick={() => switchTab("signin")}
+                  className={`min-h-[40px] rounded-lg text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#38BDF8] ${
+                    tab === "signin"
+                      ? "bg-[#161E2E] text-white"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Sign in
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === "signup"}
+                  onClick={() => switchTab("signup")}
+                  className={`min-h-[40px] rounded-lg text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#38BDF8] ${
+                    tab === "signup"
+                      ? "bg-[#161E2E] text-white"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Sign up
+                </button>
+              </div>
+
+              {!verificationSent && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignIn}
+                    disabled={googleLoading || loading}
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-2.5 rounded-xl border border-slate-400/20 bg-[#111827] px-4 py-2.5 text-sm font-medium text-slate-100 transition-colors hover:border-slate-400/35 hover:bg-[#161E2E] disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#38BDF8]"
+                  >
+                    {googleLoading ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <GoogleIcon />
+                    )}
+                    <span>Continue with Google</span>
+                  </button>
+
+                  <div className="my-5 flex items-center gap-3 text-xs text-slate-500">
+                    <span className="h-px flex-1 bg-slate-400/12" />
+                    <span>or continue with email</span>
+                    <span className="h-px flex-1 bg-slate-400/12" />
+                  </div>
+                </>
+              )}
+            </>
           ) : null}
 
           {verificationSent ? (
@@ -179,13 +283,23 @@ export function AuthView({
                 Please check <span className="font-medium text-white">{email}</span> and
                 confirm your address before signing in.
               </p>
-              <button
-                type="button"
-                onClick={() => switchTab("signin")}
-                className="mt-4 min-h-[40px] w-full rounded-lg bg-[#2563EB] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#1D4ED8]"
-              >
-                Return to Sign in
-              </button>
+              <div className="mt-4 space-y-2">
+                <button
+                  type="button"
+                  onClick={() => switchTab("signin")}
+                  className="min-h-[40px] w-full rounded-lg bg-[#2563EB] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#1D4ED8]"
+                >
+                  Return to Sign in
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResendVerification}
+                  disabled={resendLoading}
+                  className="min-h-[38px] w-full rounded-lg border border-slate-400/20 px-4 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800/60"
+                >
+                  {resendLoading ? "Sending..." : "Resend verification email"}
+                </button>
+              </div>
             </div>
           ) : (
             <form onSubmit={handleSubmit} className="space-y-4">
@@ -267,9 +381,19 @@ export function AuthView({
               {error && (
                 <div
                   role="alert"
-                  className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-red-200"
+                  className="space-y-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-red-200"
                 >
-                  {error}
+                  <p>{error}</p>
+                  {showResend && mode === "supabase" && (
+                    <button
+                      type="button"
+                      onClick={handleResendVerification}
+                      disabled={resendLoading}
+                      className="font-medium text-sky-300 underline underline-offset-2 hover:text-sky-200"
+                    >
+                      {resendLoading ? "Sending..." : "Resend verification email"}
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -284,7 +408,7 @@ export function AuthView({
 
               <button
                 type="submit"
-                disabled={loading}
+                disabled={loading || googleLoading}
                 className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[#2563EB] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#1D4ED8] disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#38BDF8]"
               >
                 {loading && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}

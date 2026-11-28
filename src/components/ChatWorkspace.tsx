@@ -3,10 +3,13 @@ import {
   Check,
   Copy,
   Edit3,
+  FileText,
   Home,
+  Image as ImageIcon,
   LogOut,
   Menu,
   MessageSquare,
+  Paperclip,
   Plus,
   RotateCcw,
   Search,
@@ -21,6 +24,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
@@ -32,9 +36,12 @@ import {
   renameConversation,
   saveMessage,
   streamChatCompletion,
+  truncateMessagesFrom,
+  updateMessageContent,
 } from "../lib/averonApi";
 import type {
   AppRoute,
+  ChatAttachment,
   ChatMessage,
   Conversation,
   PersistenceMode,
@@ -51,6 +58,29 @@ const SUGGESTED_PROMPTS = [
   "Summarize a document.",
   "Help me plan a project.",
 ];
+
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_TEXT_BYTES = 200 * 1024;
+
+const IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+const TEXT_MIME_TYPES = new Set([
+  "text/plain",
+  "text/markdown",
+  "text/csv",
+  "application/json",
+]);
+
+function inferTextMimeType(file: File): ChatAttachment["mimeType"] | null {
+  if (TEXT_MIME_TYPES.has(file.type)) {
+    return file.type as ChatAttachment["mimeType"];
+  }
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith(".md")) return "text/markdown";
+  if (lower.endsWith(".csv")) return "text/csv";
+  if (lower.endsWith(".json")) return "application/json";
+  if (lower.endsWith(".txt")) return "text/plain";
+  return null;
+}
 
 interface ChatWorkspaceProps {
   user: UserProfile;
@@ -76,6 +106,7 @@ export function ChatWorkspace({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [composerText, setComposerText] = useState("");
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [loadingThreads, setLoadingThreads] = useState(true);
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -87,11 +118,21 @@ export function ChatWorkspace({
 
   const [editingConvId, setEditingConvId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingMsgText, setEditingMsgText] = useState("");
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const activeConversationIdRef = useRef<string | null>(activeConversationId);
+  const skipNextLoadConvRef = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const updateActiveConversation = useCallback((id: string | null) => {
+    activeConversationIdRef.current = id;
+    setActiveConversationId(id);
+  }, []);
 
   const refreshConversations = useCallback(async () => {
     setLoadingThreads(true);
@@ -107,6 +148,11 @@ export function ChatWorkspace({
   useEffect(() => {
     if (!activeConversationId) {
       setMessages([]);
+      setLoadingMessages(false);
+      return;
+    }
+    if (skipNextLoadConvRef.current === activeConversationId) {
+      skipNextLoadConvRef.current = null;
       return;
     }
     let cancelled = false;
@@ -148,8 +194,10 @@ export function ChatWorkspace({
     if (isStreaming) {
       abortRef.current?.abort();
     }
-    setActiveConversationId(null);
+    updateActiveConversation(null);
     setMessages([]);
+    setAttachments([]);
+    setEditingMsgId(null);
     setErrorBanner(null);
     setMobileMenuOpen(false);
     textareaRef.current?.focus();
@@ -159,7 +207,9 @@ export function ChatWorkspace({
     if (isStreaming) {
       abortRef.current?.abort();
     }
-    setActiveConversationId(id);
+    updateActiveConversation(id);
+    setAttachments([]);
+    setEditingMsgId(null);
     setErrorBanner(null);
     setMobileMenuOpen(false);
   };
@@ -169,7 +219,7 @@ export function ChatWorkspace({
     if (!ok) return;
     setConversations((prev) => prev.filter((c) => c.id !== id));
     if (activeConversationId === id) {
-      setActiveConversationId(null);
+      updateActiveConversation(null);
       setMessages([]);
     }
   };
@@ -184,9 +234,76 @@ export function ChatWorkspace({
     }
   };
 
+  const handleFileSelect = async (e: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (files.length === 0) return;
+
+    setErrorBanner(null);
+    const nextAttachments: ChatAttachment[] = [...attachments];
+
+    for (const file of files) {
+      if (nextAttachments.length >= 3) {
+        setErrorBanner("You can attach up to 3 files per message.");
+        break;
+      }
+
+      if (IMAGE_MIME_TYPES.has(file.type)) {
+        if (file.size > MAX_IMAGE_BYTES) {
+          setErrorBanner(`${file.name} exceeds the 4 MB image limit.`);
+          continue;
+        }
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = String(reader.result || "");
+            const idx = result.indexOf(",");
+            resolve(idx >= 0 ? result.slice(idx + 1) : result);
+          };
+          reader.onerror = () => reject(new Error("Read error"));
+          reader.readAsDataURL(file);
+        });
+        nextAttachments.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          name: file.name,
+          mimeType: file.type as ChatAttachment["mimeType"],
+          kind: "image",
+          data: base64,
+          sizeBytes: file.size,
+        });
+        continue;
+      }
+
+      const textMime = inferTextMimeType(file);
+      if (textMime) {
+        if (file.size > MAX_TEXT_BYTES) {
+          setErrorBanner(`${file.name} exceeds the 200 KB text document limit.`);
+          continue;
+        }
+        const textData = await file.text();
+        nextAttachments.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          name: file.name,
+          mimeType: textMime,
+          kind: "text",
+          data: textData,
+          sizeBytes: file.size,
+        });
+        continue;
+      }
+
+      setErrorBanner(
+        `Unsupported file format (${file.name}). Allowed: PNG, JPEG, WEBP, TXT, MD, CSV, JSON.`
+      );
+    }
+
+    setAttachments(nextAttachments);
+  };
+
   const runAssistantTurn = async (
     convId: string,
-    historyForApi: Array<{ role: "user" | "assistant"; content: string }>
+    historyForApi: Array<{ role: "user" | "assistant"; content: string }>,
+    turnAttachments?: ChatAttachment[]
   ) => {
     setErrorBanner(null);
     setIsStreaming(true);
@@ -212,22 +329,29 @@ export function ChatWorkspace({
       const result = await streamChatCompletion({
         conversationId: convId,
         messages: historyForApi,
+        attachments: turnAttachments,
         signal: controller.signal,
         onDelta: (delta) => {
           accumulated += delta;
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantTempId ? { ...m, content: accumulated } : m
-            )
-          );
+          if (activeConversationIdRef.current === convId) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantTempId ? { ...m, content: accumulated } : m
+              )
+            );
+          }
         },
       });
 
       if (result.error) {
         finalStatus = "error";
-        setErrorBanner(result.error);
-        if (!accumulated) {
-          setMessages((prev) => prev.filter((m) => m.id !== assistantTempId));
+        if (activeConversationIdRef.current === convId) {
+          setErrorBanner(result.error);
+          if (!accumulated) {
+            setMessages((prev) => prev.filter((m) => m.id !== assistantTempId));
+            return;
+          }
+        } else {
           return;
         }
       }
@@ -236,7 +360,9 @@ export function ChatWorkspace({
         finalStatus = "stopped";
       } else {
         finalStatus = "error";
-        setErrorBanner("Connection interrupted while streaming response.");
+        if (activeConversationIdRef.current === convId) {
+          setErrorBanner("Connection interrupted while streaming response.");
+        }
       }
     } finally {
       abortRef.current = null;
@@ -251,26 +377,37 @@ export function ChatWorkspace({
         accumulated,
         finalStatus
       );
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === assistantTempId
-            ? savedAssistant ?? {
-                ...m,
-                status: finalStatus,
-              }
-            : m
-        )
-      );
-    } else {
+      if (activeConversationIdRef.current === convId) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantTempId
+              ? savedAssistant ?? {
+                  ...m,
+                  status: finalStatus,
+                }
+              : m
+          )
+        );
+      }
+    } else if (activeConversationIdRef.current === convId) {
       setMessages((prev) => prev.filter((m) => m.id !== assistantTempId));
     }
   };
 
   const handleSend = async (promptOverride?: string) => {
-    const text = (promptOverride ?? composerText).trim();
-    if (!text || isStreaming) return;
+    const rawText = (promptOverride ?? composerText).trim();
+    const activeAttachments = promptOverride ? [] : attachments;
+    if ((!rawText && activeAttachments.length === 0) || isStreaming) return;
+
+    const attachmentNote =
+      activeAttachments.length > 0
+        ? `\n\n[Attached: ${activeAttachments.map((a) => a.name).join(", ")}]`
+        : "";
+    const text = rawText || `Please analyze the attached file(s).`;
+    const persistedText = `${text}${attachmentNote}`;
 
     setComposerText("");
+    setAttachments([]);
     setErrorBanner(null);
 
     let convId = activeConversationId;
@@ -283,7 +420,8 @@ export function ChatWorkspace({
         return;
       }
       convId = created.id;
-      setActiveConversationId(created.id);
+      skipNextLoadConvRef.current = created.id;
+      updateActiveConversation(created.id);
       setConversations((prev) => [created, ...prev]);
     }
 
@@ -291,14 +429,20 @@ export function ChatWorkspace({
       id: `temp-user-${Date.now()}`,
       conversationId: convId,
       role: "user",
-      content: text,
+      content: persistedText,
       status: "completed",
       createdAt: new Date().toISOString(),
     };
     const nextHistory = [...messages, tempUserMsg];
     setMessages(nextHistory);
 
-    const savedUser = await saveMessage(user.id, convId, "user", text, "completed");
+    const savedUser = await saveMessage(
+      user.id,
+      convId,
+      "user",
+      persistedText,
+      "completed"
+    );
     if (savedUser) {
       setMessages((prev) =>
         prev.map((m) => (m.id === tempUserMsg.id ? savedUser : m))
@@ -312,20 +456,54 @@ export function ChatWorkspace({
 
     await runAssistantTurn(
       convId,
-      nextHistory.map((m) => ({ role: m.role, content: m.content }))
+      nextHistory.map((m, idx) => ({
+        role: m.role,
+        content: idx === nextHistory.length - 1 ? text : m.content,
+      })),
+      activeAttachments
     );
   };
 
   const handleRegenerate = async (assistantMessageIndex: number) => {
     if (isStreaming || !activeConversationId) return;
+    const targetMsg = messages[assistantMessageIndex];
     const prefix = messages.slice(0, assistantMessageIndex);
     const hasUser = prefix.some((m) => m.role === "user");
-    if (!hasUser) return;
+    if (!hasUser || !targetMsg) return;
 
+    await truncateMessagesFrom(activeConversationId, targetMsg.id, true);
     setMessages(prefix);
     await runAssistantTurn(
       activeConversationId,
       prefix.map((m) => ({ role: m.role, content: m.content }))
+    );
+  };
+
+  const handleSaveEditedMessage = async (msgIndex: number) => {
+    const trimmed = editingMsgText.trim();
+    const targetMsg = messages[msgIndex];
+    if (!trimmed || !targetMsg || !activeConversationId || isStreaming) {
+      setEditingMsgId(null);
+      return;
+    }
+
+    setEditingMsgId(null);
+    const updated = await updateMessageContent(
+      activeConversationId,
+      targetMsg.id,
+      trimmed
+    );
+    await truncateMessagesFrom(activeConversationId, targetMsg.id, false);
+
+    const updatedPrefix = messages.slice(0, msgIndex + 1).map((m, idx) =>
+      idx === msgIndex
+        ? updated ?? { ...m, content: trimmed }
+        : m
+    );
+    setMessages(updatedPrefix);
+    await runAssistantTurn(
+      activeConversationId,
+      updatedPrefix.map((m) => ({ role: m.role, content: m.content }))
     );
   };
 
@@ -357,7 +535,6 @@ export function ChatWorkspace({
 
   const sidebarContent = (
     <div className="flex h-full flex-col bg-[#080B12] text-slate-200">
-      {/* Sidebar Top Brand & New Chat */}
       <div className="flex items-center justify-between border-b border-slate-400/12 px-4 py-3.5">
         <button
           type="button"
@@ -407,7 +584,6 @@ export function ChatWorkspace({
         </div>
       </div>
 
-      {/* Recent Conversations */}
       <div className="flex-1 overflow-y-auto px-2.5 py-1">
         <div className="px-2 pb-1.5 text-[11px] font-medium tracking-wider text-slate-500 uppercase">
           Recent conversations
@@ -491,8 +667,7 @@ export function ChatWorkspace({
         )}
       </div>
 
-      {/* Bottom Profile, Settings & Sign Out */}
-      <div className="border-t border-slate-400/12 p-3 space-y-1">
+      <div className="space-y-1 border-t border-slate-400/12 p-3">
         <button
           type="button"
           onClick={() => onNavigate("/")}
@@ -534,14 +709,12 @@ export function ChatWorkspace({
 
   return (
     <div className="relative z-10 flex h-[100dvh] w-full overflow-hidden bg-[#06080D] text-slate-100">
-      {/* Desktop Collapsible Sidebar */}
       {desktopSidebarOpen && (
         <aside className="hidden h-full w-[264px] shrink-0 border-r border-slate-400/12 md:block">
           {sidebarContent}
         </aside>
       )}
 
-      {/* Mobile Drawer Overlay */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-40 flex md:hidden">
           <div
@@ -555,9 +728,7 @@ export function ChatWorkspace({
         </div>
       )}
 
-      {/* Main Workspace Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Minimal Top Navigation */}
         <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-400/12 bg-[#06080D]/90 px-3 sm:px-5">
           <div className="flex min-w-0 items-center gap-2">
             <button
@@ -586,7 +757,6 @@ export function ChatWorkspace({
           </div>
         </header>
 
-        {/* Centered Conversation Area */}
         <main className="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
           <div className="mx-auto flex min-h-full max-w-[780px] flex-col">
             {loadingMessages ? (
@@ -601,7 +771,7 @@ export function ChatWorkspace({
                   What would you like to work on?
                 </h1>
                 <p className="mt-2 max-w-md text-sm text-slate-400">
-                  Ask a question, draft content, review code, or start from a prompt below.
+                  Ask a question, draft content, review code, or attach a file below.
                 </p>
 
                 <div className="mt-7 grid w-full max-w-2xl grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -632,12 +802,76 @@ export function ChatWorkspace({
                   return (
                     <div
                       key={msg.id}
-                      className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}
+                      className={`group flex flex-col ${isUser ? "items-end" : "items-start"}`}
                     >
                       {isUser ? (
-                        <div className="max-w-[88%] rounded-2xl border border-slate-400/16 bg-[#111827] px-4 py-3 text-[15px] leading-relaxed whitespace-pre-wrap text-slate-100 sm:max-w-[78%]">
-                          {msg.content}
-                        </div>
+                        editingMsgId === msg.id ? (
+                          <div className="w-full max-w-[88%] rounded-2xl border border-sky-400/40 bg-[#111827] p-3 sm:max-w-[78%]">
+                            <textarea
+                              rows={3}
+                              value={editingMsgText}
+                              onChange={(e) => setEditingMsgText(e.target.value)}
+                              aria-label="Edit message"
+                              className="w-full resize-y bg-transparent text-sm leading-relaxed text-slate-100 focus:outline-none"
+                            />
+                            <div className="mt-2 flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setEditingMsgId(null)}
+                                className="min-h-[34px] rounded-lg border border-slate-400/20 px-3 text-xs text-slate-300 hover:bg-slate-800"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleSaveEditedMessage(idx)}
+                                className="min-h-[34px] rounded-lg bg-[#2563EB] px-3 text-xs font-medium text-white hover:bg-[#1D4ED8]"
+                              >
+                                Save &amp; Resend
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex max-w-[88%] flex-col items-end gap-1 sm:max-w-[78%]">
+                            <div className="rounded-2xl border border-slate-400/16 bg-[#111827] px-4 py-3 text-[15px] leading-relaxed whitespace-pre-wrap text-slate-100">
+                              {msg.content}
+                            </div>
+                            {!isStreaming && (
+                              <div className="flex items-center gap-1 opacity-100 transition-opacity md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100">
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyMessage(msg.id, msg.content)}
+                                  aria-label="Copy message"
+                                  className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+                                >
+                                  {copiedMessageId === msg.id ? (
+                                    <>
+                                      <Check className="h-3 w-3 text-sky-400" />
+                                      <span>Copied</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3 w-3" />
+                                      <span>Copy</span>
+                                    </>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingMsgId(msg.id);
+                                    setEditingMsgText(msg.content);
+                                  }}
+                                  aria-label="Edit message"
+                                  className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+                                >
+                                  <Edit3 className="h-3 w-3" />
+                                  <span>Edit</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )
                       ) : (
                         <div className="flex w-full gap-3.5">
                           <div className="mt-0.5 hidden shrink-0 sm:block">
@@ -710,10 +944,57 @@ export function ChatWorkspace({
           </div>
         </main>
 
-        {/* Sticky Responsive Composer */}
         <div className="shrink-0 border-t border-slate-400/12 bg-[#06080D]/95 px-3 py-3 sm:px-6 sm:py-4">
           <form onSubmit={handleFormSubmit} className="mx-auto max-w-[780px]">
+            {attachments.length > 0 && (
+              <div className="mb-2 flex flex-wrap gap-2">
+                {attachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-400/20 bg-[#111827] px-2.5 py-1.5 text-xs text-slate-200"
+                  >
+                    {att.kind === "image" ? (
+                      <ImageIcon className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                    ) : (
+                      <FileText className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                    )}
+                    <span className="max-w-[160px] truncate">{att.name}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAttachments((prev) => prev.filter((a) => a.id !== att.id))
+                      }
+                      aria-label={`Remove ${att.name}`}
+                      className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="flex items-end gap-2 rounded-2xl border border-slate-400/18 bg-[#0B0F17] p-2 focus-within:border-blue-400/50">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept="image/png,image/jpeg,image/webp,.txt,.md,.csv,.json"
+                onChange={handleFileSelect}
+                className="hidden"
+                aria-hidden="true"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isStreaming}
+                aria-label="Attach image or text file"
+                title="Attach PNG/JPEG/WEBP (<=4MB) or TXT/MD/CSV/JSON (<=200KB)"
+                className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-slate-400 transition-colors hover:bg-slate-800/70 hover:text-slate-100 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[#38BDF8]"
+              >
+                <Paperclip className="h-4 w-4" />
+              </button>
+
               <textarea
                 ref={textareaRef}
                 rows={1}
@@ -722,7 +1003,7 @@ export function ChatWorkspace({
                 onKeyDown={handleTextareaKeyDown}
                 placeholder="Message Averon AI..."
                 aria-label="Message Averon AI"
-                className="max-h-[180px] min-h-[44px] flex-1 resize-none bg-transparent px-3 py-2.5 text-[15px] leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                className="max-h-[180px] min-h-[44px] flex-1 resize-none bg-transparent px-2 py-2.5 text-[15px] leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none"
               />
 
               {isStreaming ? (
@@ -738,7 +1019,7 @@ export function ChatWorkspace({
               ) : (
                 <button
                   type="submit"
-                  disabled={!composerText.trim()}
+                  disabled={!composerText.trim() && attachments.length === 0}
                   aria-label="Send message"
                   className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#2563EB] text-white transition-colors hover:bg-[#1D4ED8] disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 focus-visible:outline-2 focus-visible:outline-[#38BDF8]"
                 >

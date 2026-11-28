@@ -25,6 +25,22 @@ export interface Conversation {
   updatedAt: string;
 }
 
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType:
+    | "image/png"
+    | "image/jpeg"
+    | "image/webp"
+    | "text/plain"
+    | "text/markdown"
+    | "text/csv"
+    | "application/json";
+  kind: "image" | "text";
+  data: string;
+  sizeBytes: number;
+}
+
 export interface ChatMessage {
   id: string;
   conversationId: string;
@@ -37,6 +53,11 @@ export interface ChatMessage {
 export interface HealthStatus {
   ok: boolean;
   mode: PersistenceMode;
+  supabaseConfigured?: boolean;
+  supabasePublicConfig?: {
+    url: string;
+    publishableKey: string;
+  };
   model: string;
   geminiConfigured: boolean;
 }

@@ -1,30 +1,30 @@
 import type { IncomingMessage, ServerResponse } from "http";
+import {
+  applyApiCors,
+  readJsonBody,
+  sendJson,
+} from "../../server/apiHandlers.ts";
 import { handleChatStream } from "../../server/chatCore.ts";
 
-interface VercelRequest extends IncomingMessage {
-  body?: unknown;
-}
-
-export default async function handler(req: VercelRequest, res: ServerResponse) {
-  if (req.method !== "POST") {
-    res.statusCode = 405;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Method not allowed." }));
+export default async function handler(
+  req: IncomingMessage,
+  res: ServerResponse
+) {
+  if (!applyApiCors(req, res)) {
     return;
   }
 
-  let body = req.body;
-  if (body === undefined) {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    try {
-      body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    } catch {
-      body = null;
-    }
+  if (req.method !== "POST") {
+    res.setHeader("Allow", "POST");
+    sendJson(res, 405, { error: "Method not allowed." });
+    return;
   }
 
-  await handleChatStream(req, res, body);
+  const parsed = await readJsonBody(req, 8 * 1024 * 1024);
+  if (!parsed.ok) {
+    sendJson(res, parsed.status, { error: parsed.error });
+    return;
+  }
+
+  await handleChatStream(req, res, parsed.data);
 }

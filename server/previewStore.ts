@@ -78,8 +78,17 @@ function persistStore(): void {
     fs.writeFileSync(tempFile, JSON.stringify(memoryStore, null, 2), "utf8");
     fs.renameSync(tempFile, DATA_FILE);
   } catch {
-    // In read-only environments, in-memory state remains active for the session
+    // In read-only/serverless environments, in-memory state remains active for the instance
   }
+}
+
+export function resetPreviewStoreForTests(): void {
+  memoryStore = {
+    users: [],
+    conversations: [],
+    messages: [],
+    dailyUsage: {},
+  };
 }
 
 export function hashPassword(password: string): string {
@@ -286,10 +295,54 @@ export function appendPreviewMessage(
   conv.updatedAt = now;
   if (conv.title === "New conversation" && role === "user") {
     const clean = content.replace(/\s+/g, " ").trim();
-    conv.title = clean.length > 48 ? `${clean.slice(0, 48)}...` : clean || "New conversation";
+    conv.title =
+      clean.length > 48 ? `${clean.slice(0, 48)}...` : clean || "New conversation";
   }
   persistStore();
   return message;
+}
+
+export function updatePreviewMessageContent(
+  userId: string,
+  conversationId: string,
+  messageId: string,
+  content: string
+): PreviewMessage | null {
+  const conv = getPreviewConversation(userId, conversationId);
+  if (!conv) return null;
+  const msg = memoryStore.messages.find(
+    (m) =>
+      m.id === messageId &&
+      m.conversationId === conversationId &&
+      m.userId === userId
+  );
+  if (!msg) return null;
+  msg.content = content.trim();
+  conv.updatedAt = new Date().toISOString();
+  persistStore();
+  return msg;
+}
+
+export function truncatePreviewMessagesFrom(
+  userId: string,
+  conversationId: string,
+  fromMessageId: string,
+  inclusive = true
+): boolean {
+  const conv = getPreviewConversation(userId, conversationId);
+  if (!conv) return false;
+  const thread = listPreviewMessages(userId, conversationId);
+  if (!thread) return false;
+  const idx = thread.findIndex((m) => m.id === fromMessageId);
+  if (idx === -1) return false;
+  const deleteStart = inclusive ? idx : idx + 1;
+  const idsToRemove = new Set(thread.slice(deleteStart).map((m) => m.id));
+  memoryStore.messages = memoryStore.messages.filter(
+    (m) => !idsToRemove.has(m.id)
+  );
+  conv.updatedAt = new Date().toISOString();
+  persistStore();
+  return true;
 }
 
 export function checkAndIncrementDailyQuota(

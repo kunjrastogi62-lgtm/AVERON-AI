@@ -1,6 +1,30 @@
 {
   "rewrites": [
     {
+      "source": "/api/auth/me",
+      "destination": "/api/auth/me"
+    },
+    {
+      "source": "/api/health",
+      "destination": "/api/health"
+    },
+    {
+      "source": "/api/ai/chat",
+      "destination": "/api/ai/chat"
+    },
+    {
+      "source": "/api/auth/:path*",
+      "destination": "/api/preview"
+    },
+    {
+      "source": "/api/conversations",
+      "destination": "/api/preview"
+    },
+    {
+      "source": "/api/conversations/:path*",
+      "destination": "/api/preview"
+    },
+    {
       "source": "/((?!api/).*)",
       "destination": "/index.html"
     }

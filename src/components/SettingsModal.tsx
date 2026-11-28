@@ -1,6 +1,6 @@
 import { Download, LogOut, X } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import { updateDisplayName } from "../lib/averonApi";
+import { listMessages, updateDisplayName } from "../lib/averonApi";
 import type {
   AppRoute,
   Conversation,
@@ -31,6 +31,7 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [displayName, setDisplayName] = useState(user.displayName);
   const [saving, setSaving] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -49,22 +50,33 @@ export function SettingsModal({
     setStatusMessage("Profile updated.");
   };
 
-  const handleExport = () => {
-    const payload = {
-      exportedAt: new Date().toISOString(),
-      product: "Averon AI",
-      user: { email: user.email, displayName: user.displayName },
-      conversations,
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], {
-      type: "application/json",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `averon-ai-export-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleExport = async () => {
+    setExporting(true);
+    try {
+      const fullConversations = await Promise.all(
+        conversations.map(async (conv) => ({
+          ...conv,
+          messages: await listMessages(conv.id),
+        }))
+      );
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        product: "Averon AI",
+        user: { email: user.email, displayName: user.displayName },
+        conversations: fullConversations,
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `averon-ai-export-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } finally {
+      setExporting(false);
+    }
   };
 
   return (
@@ -162,10 +174,11 @@ export function SettingsModal({
           <button
             type="button"
             onClick={handleExport}
-            className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-400/18 bg-[#111827] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-slate-400/35 hover:text-white"
+            disabled={exporting}
+            className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-400/18 bg-[#111827] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-slate-400/35 hover:text-white disabled:opacity-60"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Export Conversations (JSON)</span>
+            <span>{exporting ? "Exporting..." : "Export Conversations (JSON)"}</span>
           </button>
 
           <button
