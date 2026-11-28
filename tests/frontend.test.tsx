@@ -178,4 +178,91 @@ describe("Averon AI Frontend Components", () => {
       );
     });
   });
+
+  it("prevents duplicate submissions, preserves partial output on Stop, and supports Retry with Request ID without duplicating user message", async () => {
+    const averonApi = await import("../src/lib/averonApi");
+    const streamMock = vi.mocked(averonApi.streamChatCompletion);
+    const saveMock = vi.mocked(averonApi.saveMessage);
+    streamMock.mockClear();
+    saveMock.mockClear();
+
+    let rejectOrResolveSecond: ((val: { model?: string }) => void) | null = null;
+    streamMock.mockImplementationOnce(async ({ signal, onDelta }) => {
+      onDelta("Partial stream ");
+      await new Promise<void>((_, reject) => {
+        signal.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+      return { model: "gemini-4-hydrogen" };
+    });
+
+    render(
+      <ChatWorkspace
+        user={{ id: "user-1", email: "user@averon.ai", displayName: "Kunj" }}
+        model="gemini-4-hydrogen"
+        mode="preview"
+        onUserUpdated={vi.fn()}
+        onSignOut={vi.fn()}
+        onNavigate={vi.fn()}
+      />
+    );
+
+    const textarea = screen.getByLabelText("Message Averon AI");
+    fireEvent.change(textarea, { target: { value: "First turn test" } });
+
+    const form = textarea.closest("form")!;
+    // Rapid double submission should only trigger a single request
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+
+    await waitFor(() => {
+      expect(screen.getByText("Partial stream")).toBeInTheDocument();
+    });
+    expect(streamMock).toHaveBeenCalledTimes(1);
+
+    // Click Stop and verify partial output + stopped indicator are preserved
+    fireEvent.click(screen.getByRole("button", { name: "Stop generation" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Stopped/i)).toBeInTheDocument();
+    });
+
+    // Trigger Regenerate -> fails with retryable 503 + Request ID -> click Retry
+    streamMock.mockImplementationOnce(async () => ({
+      error: "The AI service is temporarily unavailable. Please retry.",
+      requestId: "req_retry_check_1",
+      status: 503,
+      retryable: true,
+    }));
+
+    fireEvent.click(screen.getByRole("button", { name: /Regenerate/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("req_retry_check_1");
+      expect(screen.getByRole("button", { name: /Retry/i })).toBeInTheDocument();
+    });
+
+    const userSavesBeforeRetry = saveMock.mock.calls.filter(
+      (call) => call[2] === "user"
+    ).length;
+
+    streamMock.mockImplementationOnce(
+      ({ onDelta }) =>
+        new Promise((resolve) => {
+          rejectOrResolveSecond = resolve;
+          onDelta("Clean retry answer.");
+          resolve({ model: "gemini-4-hydrogen" });
+        })
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Retry/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Clean retry answer.")).toBeInTheDocument();
+    });
+    expect(rejectOrResolveSecond).toBeTruthy();
+
+    const userSavesAfterRetry = saveMock.mock.calls.filter(
+      (call) => call[2] === "user"
+    ).length;
+    expect(userSavesAfterRetry).toBe(userSavesBeforeRetry);
+  });
 });

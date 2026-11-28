@@ -10,7 +10,11 @@ import {
   handlePreviewRouter,
   sendJson,
 } from "./server/apiHandlers.ts";
-import { getHealthPayload, handleChatStream } from "./server/chatCore.ts";
+import {
+  getHealthPayload,
+  handleAiDiagnostics,
+  handleChatStream,
+} from "./server/chatCore.ts";
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -52,6 +56,10 @@ app.all("/api/auth/me", async (req, res) => {
 
 app.post("/api/ai/chat", async (req, res) => {
   await handleChatStream(req, res, req.body);
+});
+
+app.get("/api/ai/diagnostics", async (req, res) => {
+  await handleAiDiagnostics(req, res);
 });
 
 app.use("/api", async (req, res) => {

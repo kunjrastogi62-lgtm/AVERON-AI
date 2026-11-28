@@ -75,3 +75,36 @@ export interface HealthStatus {
   model: string;
   geminiConfigured: boolean;
 }
+
+export type ReasoningLevel = "low" | "medium" | "high";
+
+export type StreamPhase = "idle" | "sending" | "thinking" | "streaming";
+
+export type AiErrorCategory =
+  | "auth_expired"
+  | "auth_config"
+  | "rate_limit"
+  | "model_unavailable"
+  | "bad_request"
+  | "server_error"
+  | "timeout"
+  | "network"
+  | "empty_response"
+  | "forbidden";
+
+export interface StreamCompletionResult {
+  model?: string;
+  requestId?: string;
+  reasoningLevel?: ReasoningLevel;
+  firstTokenMs?: number;
+  totalMs?: number;
+  finishReason?: string;
+  error?: string;
+  category?: AiErrorCategory;
+  code?: string;
+  status?: number;
+  retryAfterSeconds?: number;
+  retryable?: boolean;
+  partialPreserved?: boolean;
+  authExpired?: boolean;
+}

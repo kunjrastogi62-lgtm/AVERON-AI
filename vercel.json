@@ -2,6 +2,14 @@
   "framework": "vite",
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
+  "functions": {
+    "api/ai/chat.ts": {
+      "maxDuration": 60
+    },
+    "api/ai/diagnostics.ts": {
+      "maxDuration": 15
+    }
+  },
   "headers": [
     {
       "source": "/(.*)",
@@ -33,6 +41,10 @@
     {
       "source": "/api/ai/chat",
       "destination": "/api/ai/chat"
+    },
+    {
+      "source": "/api/ai/diagnostics",
+      "destination": "/api/ai/diagnostics"
     },
     {
       "source": "/api/auth/:path*",

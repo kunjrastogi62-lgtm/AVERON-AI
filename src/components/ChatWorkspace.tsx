@@ -48,6 +48,7 @@ import type {
   ChatMessage,
   Conversation,
   PersistenceMode,
+  StreamPhase,
   UserProfile,
 } from "../types/averon";
 import { AveronMark } from "./AveronMark";
@@ -115,9 +116,14 @@ export function ChatWorkspace({
   const [composerText, setComposerText] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [streamPhase, setStreamPhase] = useState<StreamPhase>("idle");
   const [loadingThreads, setLoadingThreads] = useState(true);
   const [loadingMessages, setLoadingMessages] = useState(false);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [errorInfo, setErrorInfo] = useState<{
+    message: string;
+    requestId?: string;
+    retryable?: boolean;
+  } | null>(null);
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
@@ -130,11 +136,35 @@ export function ChatWorkspace({
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const inFlightRequestRef = useRef(false);
+  const lastFailedTurnRef = useRef<{
+    convId: string;
+    history: Array<{ role: "user" | "assistant"; content: string }>;
+    attachments?: ChatAttachment[];
+  } | null>(null);
   const activeConversationIdRef = useRef<string | null>(activeConversationId);
   const skipNextLoadConvRef = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const setErrorBanner = useCallback(
+    (
+      message: string | null,
+      details?: { requestId?: string; retryable?: boolean }
+    ) => {
+      if (!message) {
+        setErrorInfo(null);
+        return;
+      }
+      setErrorInfo({
+        message,
+        requestId: details?.requestId,
+        retryable: details?.retryable,
+      });
+    },
+    []
+  );
 
   const updateActiveConversation = useCallback((id: string | null) => {
     activeConversationIdRef.current = id;
@@ -211,9 +241,10 @@ export function ChatWorkspace({
   );
 
   const handleNewChat = () => {
-    if (isStreaming) {
+    if (isStreaming || inFlightRequestRef.current) {
       abortRef.current?.abort();
     }
+    lastFailedTurnRef.current = null;
     updateActiveConversation(null);
     setMessages([]);
     setAttachments([]);
@@ -224,9 +255,10 @@ export function ChatWorkspace({
   };
 
   const handleSelectConversation = (id: string) => {
-    if (isStreaming) {
+    if (isStreaming || inFlightRequestRef.current) {
       abortRef.current?.abort();
     }
+    lastFailedTurnRef.current = null;
     updateActiveConversation(id);
     setAttachments([]);
     setEditingMsgId(null);
@@ -326,7 +358,9 @@ export function ChatWorkspace({
     turnAttachments?: ChatAttachment[]
   ) => {
     setErrorBanner(null);
+    lastFailedTurnRef.current = null;
     setIsStreaming(true);
+    setStreamPhase("thinking");
 
     const assistantTempId = `temp-assistant-${Date.now()}`;
     const placeholder: ChatMessage = {
@@ -348,9 +382,15 @@ export function ChatWorkspace({
     try {
       const result = await streamChatCompletion({
         conversationId: convId,
+        model,
         messages: historyForApi,
         attachments: turnAttachments,
         signal: controller.signal,
+        onStatus: (phase) => {
+          if (activeConversationIdRef.current === convId) {
+            setStreamPhase(phase);
+          }
+        },
         onDelta: (delta) => {
           accumulated += delta;
           if (activeConversationIdRef.current === convId) {
@@ -370,7 +410,17 @@ export function ChatWorkspace({
         }
         finalStatus = "error";
         if (activeConversationIdRef.current === convId) {
-          setErrorBanner(result.error);
+          if (result.retryable) {
+            lastFailedTurnRef.current = {
+              convId,
+              history: historyForApi,
+              attachments: turnAttachments,
+            };
+          }
+          setErrorBanner(result.error, {
+            requestId: result.requestId,
+            retryable: result.retryable,
+          });
           if (!accumulated) {
             setMessages((prev) => prev.filter((m) => m.id !== assistantTempId));
             return;
@@ -385,12 +435,20 @@ export function ChatWorkspace({
       } else {
         finalStatus = "error";
         if (activeConversationIdRef.current === convId) {
-          setErrorBanner("Connection interrupted while streaming response.");
+          lastFailedTurnRef.current = {
+            convId,
+            history: historyForApi,
+            attachments: turnAttachments,
+          };
+          setErrorBanner("Connection interrupted. Try continuing or regenerating.", {
+            retryable: true,
+          });
         }
       }
     } finally {
       abortRef.current = null;
       setIsStreaming(false);
+      setStreamPhase("idle");
     }
 
     if (accumulated.trim()) {
@@ -419,119 +477,159 @@ export function ChatWorkspace({
   };
 
   const handleSend = async (promptOverride?: string) => {
+    if (inFlightRequestRef.current || isStreaming) return;
     const rawText = (promptOverride ?? composerText).trim();
     const activeAttachments = promptOverride ? [] : attachments;
-    if ((!rawText && activeAttachments.length === 0) || isStreaming) return;
+    if (!rawText && activeAttachments.length === 0) return;
 
-    const attachmentNote =
-      activeAttachments.length > 0
-        ? `\n\n[Attached: ${activeAttachments.map((a) => a.name).join(", ")}]`
-        : "";
-    const text = rawText || `Please analyze the attached file(s).`;
-    const persistedText = `${text}${attachmentNote}`;
+    inFlightRequestRef.current = true;
+    setStreamPhase("sending");
 
-    setComposerText("");
-    setAttachments([]);
-    setErrorBanner(null);
+    try {
+      const attachmentNote =
+        activeAttachments.length > 0
+          ? `\n\n[Attached: ${activeAttachments.map((a) => a.name).join(", ")}]`
+          : "";
+      const text = rawText || `Please analyze the attached file(s).`;
+      const persistedText = `${text}${attachmentNote}`;
 
-    let convId = activeConversationId;
-    if (!convId) {
-      const cleanTitle =
-        text.replace(/\s+/g, " ").slice(0, 48) + (text.length > 48 ? "..." : "");
-      clearLastApiNotice();
-      const created = await createConversation(user.id, cleanTitle, model);
-      if (!created) {
-        setErrorBanner(
-          getLastApiNotice() ?? "Unable to create a new conversation."
-        );
-        return;
+      setComposerText("");
+      setAttachments([]);
+      setErrorBanner(null);
+
+      let convId = activeConversationId;
+      if (!convId) {
+        const cleanTitle =
+          text.replace(/\s+/g, " ").slice(0, 48) + (text.length > 48 ? "..." : "");
+        clearLastApiNotice();
+        const created = await createConversation(user.id, cleanTitle, model);
+        if (!created) {
+          setErrorBanner(
+            getLastApiNotice() ?? "Unable to create a new conversation.",
+            { retryable: true }
+          );
+          setStreamPhase("idle");
+          return;
+        }
+        convId = created.id;
+        skipNextLoadConvRef.current = created.id;
+        updateActiveConversation(created.id);
+        setConversations((prev) => [created, ...prev]);
       }
-      convId = created.id;
-      skipNextLoadConvRef.current = created.id;
-      updateActiveConversation(created.id);
-      setConversations((prev) => [created, ...prev]);
-    }
 
-    const tempUserMsg: ChatMessage = {
-      id: `temp-user-${Date.now()}`,
-      conversationId: convId,
-      role: "user",
-      content: persistedText,
-      status: "completed",
-      createdAt: new Date().toISOString(),
-    };
-    const nextHistory = [...messages, tempUserMsg];
-    setMessages(nextHistory);
+      const tempUserMsg: ChatMessage = {
+        id: `temp-user-${Date.now()}`,
+        conversationId: convId,
+        role: "user",
+        content: persistedText,
+        status: "completed",
+        createdAt: new Date().toISOString(),
+      };
+      const nextHistory = [...messages, tempUserMsg];
+      setMessages(nextHistory);
 
-    const savedUser = await saveMessage(
-      user.id,
-      convId,
-      "user",
-      persistedText,
-      "completed"
-    );
-    if (savedUser) {
-      setMessages((prev) =>
-        prev.map((m) => (m.id === tempUserMsg.id ? savedUser : m))
+      const savedUser = await saveMessage(
+        user.id,
+        convId,
+        "user",
+        persistedText,
+        "completed"
       );
-    }
+      if (savedUser) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === tempUserMsg.id ? savedUser : m))
+        );
+      }
 
-    const updatedConvList = await listConversations(user.id);
-    if (updatedConvList.length > 0) {
-      setConversations(updatedConvList);
-    }
+      const updatedConvList = await listConversations(user.id);
+      if (updatedConvList.length > 0) {
+        setConversations(updatedConvList);
+      }
 
-    await runAssistantTurn(
-      convId,
-      nextHistory.map((m, idx) => ({
-        role: m.role,
-        content: idx === nextHistory.length - 1 ? text : m.content,
-      })),
-      activeAttachments
-    );
+      await runAssistantTurn(
+        convId,
+        nextHistory.map((m, idx) => ({
+          role: m.role,
+          content: idx === nextHistory.length - 1 ? text : m.content,
+        })),
+        activeAttachments
+      );
+    } finally {
+      inFlightRequestRef.current = false;
+      setStreamPhase("idle");
+    }
+  };
+
+  const handleRetryLastFailed = async () => {
+    if (inFlightRequestRef.current || isStreaming) return;
+    const failed = lastFailedTurnRef.current;
+    if (!failed || failed.convId !== activeConversationId) return;
+
+    inFlightRequestRef.current = true;
+    try {
+      await runAssistantTurn(failed.convId, failed.history, failed.attachments);
+    } finally {
+      inFlightRequestRef.current = false;
+    }
   };
 
   const handleRegenerate = async (assistantMessageIndex: number) => {
-    if (isStreaming || !activeConversationId) return;
+    if (inFlightRequestRef.current || isStreaming || !activeConversationId) return;
     const targetMsg = messages[assistantMessageIndex];
     const prefix = messages.slice(0, assistantMessageIndex);
     const hasUser = prefix.some((m) => m.role === "user");
     if (!hasUser || !targetMsg) return;
 
-    await truncateMessagesFrom(activeConversationId, targetMsg.id, true);
-    setMessages(prefix);
-    await runAssistantTurn(
-      activeConversationId,
-      prefix.map((m) => ({ role: m.role, content: m.content }))
-    );
+    inFlightRequestRef.current = true;
+    try {
+      await truncateMessagesFrom(activeConversationId, targetMsg.id, true);
+      setMessages(prefix);
+      await runAssistantTurn(
+        activeConversationId,
+        prefix.map((m) => ({ role: m.role, content: m.content }))
+      );
+    } finally {
+      inFlightRequestRef.current = false;
+    }
   };
 
   const handleSaveEditedMessage = async (msgIndex: number) => {
     const trimmed = editingMsgText.trim();
     const targetMsg = messages[msgIndex];
-    if (!trimmed || !targetMsg || !activeConversationId || isStreaming) {
+    if (
+      !trimmed ||
+      !targetMsg ||
+      !activeConversationId ||
+      isStreaming ||
+      inFlightRequestRef.current
+    ) {
       setEditingMsgId(null);
       return;
     }
 
+    inFlightRequestRef.current = true;
     setEditingMsgId(null);
-    const updated = await updateMessageContent(
-      activeConversationId,
-      targetMsg.id,
-      trimmed
-    );
-    await truncateMessagesFrom(activeConversationId, targetMsg.id, false);
+    try {
+      const updated = await updateMessageContent(
+        activeConversationId,
+        targetMsg.id,
+        trimmed
+      );
+      await truncateMessagesFrom(activeConversationId, targetMsg.id, false);
 
-    const updatedPrefix = messages.slice(0, msgIndex + 1).map((m, idx) =>
-      idx === msgIndex
-        ? updated ?? { ...m, content: trimmed }
-        : m
-    );
-    setMessages(updatedPrefix);
-    await runAssistantTurn(
-      activeConversationId,
-      updatedPrefix.map((m) => ({ role: m.role, content: m.content }))
-    );
+      const updatedPrefix = messages.slice(0, msgIndex + 1).map((m, idx) =>
+        idx === msgIndex
+          ? updated ?? { ...m, content: trimmed }
+          : m
+      );
+      setMessages(updatedPrefix);
+      await runAssistantTurn(
+        activeConversationId,
+        updatedPrefix.map((m) => ({ role: m.role, content: m.content }))
+      );
+    } finally {
+      inFlightRequestRef.current = false;
+    }
   };
 
   const handleStopGeneration = () => {
@@ -910,7 +1008,11 @@ export function ChatWorkspace({
                             ) : (
                               <div className="flex items-center gap-2 py-1 text-sm text-slate-400">
                                 <span className="h-2 w-2 animate-pulse rounded-full bg-sky-400" />
-                                <span>Thinking...</span>
+                                <span>
+                                  {streamPhase === "sending"
+                                    ? "Sending your message..."
+                                    : "Averon AI is thinking..."}
+                                </span>
                               </div>
                             )}
 
@@ -948,6 +1050,9 @@ export function ChatWorkspace({
                                 {msg.status === "stopped" && (
                                   <span className="text-slate-500">· Stopped</span>
                                 )}
+                                {msg.status === "error" && (
+                                  <span className="text-amber-400/80">· Partial response preserved</span>
+                                )}
                               </div>
                             )}
                           </div>
@@ -960,12 +1065,30 @@ export function ChatWorkspace({
               </div>
             )}
 
-            {errorBanner && (
+            {errorInfo && (
               <div
                 role="alert"
-                className="mt-auto mb-3 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs leading-relaxed text-red-200"
+                className="mt-auto mb-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs leading-relaxed text-red-200"
               >
-                {errorBanner}
+                <div className="space-y-0.5">
+                  <div>{errorInfo.message}</div>
+                  {errorInfo.requestId && (
+                    <div className="font-mono text-[11px] text-red-300/75">
+                      Request ID: {errorInfo.requestId}
+                    </div>
+                  )}
+                </div>
+                {errorInfo.retryable && lastFailedTurnRef.current && (
+                  <button
+                    type="button"
+                    onClick={handleRetryLastFailed}
+                    disabled={isStreaming}
+                    className="inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-lg border border-red-400/35 bg-red-500/15 px-3 py-1 text-xs font-medium text-red-100 transition-colors hover:bg-red-500/25 disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>Retry</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1033,7 +1156,7 @@ export function ChatWorkspace({
                 className="max-h-[180px] min-h-[44px] flex-1 resize-none bg-transparent px-2 py-2.5 text-[15px] leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none"
               />
 
-              {isStreaming ? (
+              {isStreaming || streamPhase === "sending" ? (
                 <button
                   type="button"
                   onClick={handleStopGeneration}

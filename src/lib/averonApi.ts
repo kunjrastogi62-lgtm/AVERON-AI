@@ -1,10 +1,14 @@
 import type {
+  AiErrorCategory,
   AuthStatus,
   ChatAttachment,
   ChatMessage,
   Conversation,
   HealthStatus,
   PersistenceMode,
+  ReasoningLevel,
+  StreamCompletionResult,
+  StreamPhase,
   UserProfile,
 } from "../types/averon";
 import {
@@ -1115,16 +1119,19 @@ export async function streamChatCompletion(params: {
   conversationId: string;
   messages: Array<{ role: "user" | "assistant"; content: string }>;
   attachments?: ChatAttachment[];
-  signal: AbortSignal;
-  onDelta: (delta: string) => void;
-}): Promise<{
   model?: string;
-  error?: string;
-  status?: number;
-  authExpired?: boolean;
-}> {
+  reasoningLevel?: ReasoningLevel;
+  signal: AbortSignal;
+  onStatus?: (
+    phase: StreamPhase,
+    meta?: { requestId?: string; model?: string }
+  ) => void;
+  onDelta: (delta: string) => void;
+}): Promise<StreamCompletionResult> {
   const payload = JSON.stringify({
     conversationId: params.conversationId,
+    model: params.model,
+    reasoningLevel: params.reasoningLevel,
     messages: params.messages,
     attachments: params.attachments?.map((a) => ({
       name: a.name,
@@ -1134,104 +1141,303 @@ export async function streamChatCompletion(params: {
     })),
   });
 
-  let res = await fetch("/api/ai/chat", {
-    method: "POST",
-    credentials: "include",
-    headers: await getAuthHeaders(),
-    signal: params.signal,
-    body: payload,
-  });
+  params.onStatus?.("thinking");
 
-  if (res.status === 401 && isSupabaseClientConfigured()) {
-    const refreshedHeaders = await getAuthHeaders(true);
-    if (refreshedHeaders.Authorization) {
-      res = await fetch("/api/ai/chat", {
-        method: "POST",
-        credentials: "include",
-        headers: refreshedHeaders,
-        signal: params.signal,
-        body: payload,
-      });
+  let res: Response;
+  try {
+    res = await fetch("/api/ai/chat", {
+      method: "POST",
+      credentials: "include",
+      headers: await getAuthHeaders(),
+      signal: params.signal,
+      body: payload,
+    });
+
+    if (res.status === 401 && isSupabaseClientConfigured()) {
+      const refreshedHeaders = await getAuthHeaders(true);
+      if (refreshedHeaders.Authorization) {
+        res = await fetch("/api/ai/chat", {
+          method: "POST",
+          credentials: "include",
+          headers: refreshedHeaders,
+          signal: params.signal,
+          body: payload,
+        });
+      }
     }
+  } catch (err) {
+    if ((err as Error).name === "AbortError") {
+      throw err;
+    }
+    return {
+      error: "Connection interrupted. Try continuing or regenerating.",
+      category: "network",
+      retryable: true,
+      partialPreserved: false,
+    };
   }
 
   if (!res.ok) {
-    const parsed = await safeReadJson<{ error?: string }>(res);
+    const parsed = await safeReadJson<{
+      error?: string;
+      requestId?: string;
+      category?: AiErrorCategory;
+      code?: string;
+      httpStatus?: number;
+      retryable?: boolean;
+      retryAfterSeconds?: number;
+      model?: string;
+    }>(res);
+    const data = parsed.ok ? parsed.data : {};
+    const headerRetry = res.headers.get("retry-after");
+    const parsedRetry = headerRetry ? Number.parseInt(headerRetry, 10) : NaN;
+    const retryAfterSeconds =
+      data.retryAfterSeconds ??
+      (Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry : undefined);
+
     if (res.status === 401) {
+      if (data.category === "auth_config") {
+        return {
+          error:
+            data.error ||
+            "Gemini API credentials are missing or invalid. Please check GEMINI_API_KEY configuration.",
+          status: 401,
+          code: data.code ?? "UNAUTHENTICATED",
+          category: "auth_config",
+          requestId: data.requestId,
+          model: data.model,
+          retryable: false,
+        };
+      }
       const msg = "Your session has expired. Please sign in again.";
       notifyAuthExpired(msg);
       return {
         error: msg,
         status: 401,
+        category: "auth_expired",
+        requestId: data.requestId,
         authExpired: true,
+        retryable: false,
       };
     }
+
     if (res.status === 403) {
       return {
         error:
-          (parsed.ok && parsed.data.error) ||
-          "You do not have permission to perform this action.",
+          data.error || "You do not have permission to perform this action.",
         status: 403,
+        code: data.code,
+        category: data.category ?? "forbidden",
+        requestId: data.requestId,
+        retryable: false,
       };
     }
-    if (res.status === 429) {
+
+    if (res.status === 404) {
       return {
         error:
-          (parsed.ok && parsed.data.error) ||
-          "Too many requests. Please try again later.",
-        status: 429,
+          data.error || "The selected AI model is currently unavailable.",
+        status: 404,
+        code: data.code ?? "NOT_FOUND",
+        category: data.category ?? "model_unavailable",
+        requestId: data.requestId,
+        model: data.model,
+        retryable: false,
       };
     }
-    if (parsed.ok && parsed.data.error) {
-      return { error: parsed.data.error, status: res.status };
+
+    if (res.status === 429) {
+      const waitHint = retryAfterSeconds
+        ? ` Please wait ~${retryAfterSeconds}s and try again.`
+        : "";
+      return {
+        error:
+          (data.error ||
+            "You have reached the current AI request limit. Please try again later.") +
+          (data.error?.includes("wait") ? "" : waitHint),
+        status: 429,
+        code: data.code ?? "RESOURCE_EXHAUSTED",
+        category: "rate_limit",
+        requestId: data.requestId,
+        retryAfterSeconds,
+        retryable: false,
+      };
     }
+
+    if (res.status === 504) {
+      return {
+        error:
+          data.error ||
+          "The response took too long. Your conversation has been preserved.",
+        status: 504,
+        code: data.code ?? "DEADLINE_EXCEEDED",
+        category: "timeout",
+        requestId: data.requestId,
+        retryable: true,
+      };
+    }
+
+    if (res.status === 503) {
+      return {
+        error:
+          data.error ||
+          "The AI service is temporarily unavailable. Please retry.",
+        status: 503,
+        code: data.code ?? "UNAVAILABLE",
+        category: data.category ?? "server_error",
+        requestId: data.requestId,
+        retryable: data.retryable ?? true,
+      };
+    }
+
+    if (data.error) {
+      return {
+        error: data.error,
+        status: res.status,
+        code: data.code,
+        category: data.category,
+        requestId: data.requestId,
+        model: data.model,
+        retryable: data.retryable ?? res.status >= 500,
+      };
+    }
+
     return {
       error: formatHttpFallbackError(res.status, "Unable to generate response."),
       status: res.status,
+      retryable: res.status >= 500,
     };
   }
 
   const reader = res.body?.getReader();
   if (!reader) {
-    return { error: "Streaming is unavailable in this browser." };
+    return {
+      error: "Streaming is unavailable in this browser.",
+      category: "network",
+      retryable: true,
+    };
   }
 
   const decoder = new TextDecoder();
   let buffer = "";
   let resolvedModel: string | undefined;
+  let resolvedRequestId: string | undefined;
+  let resolvedReasoningLevel: ReasoningLevel | undefined;
+  let firstTokenMs: number | undefined;
+  let totalMs: number | undefined;
+  let finishReason: string | undefined;
+  let gotAnyDelta = false;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const lines = buffer.split("\n\n");
-    buffer = lines.pop() ?? "";
-
-    for (const block of lines) {
+  const processBlocks = (
+    blocks: string[]
+  ): StreamCompletionResult | null => {
+    for (const block of blocks) {
       const trimmed = block.trim();
       if (!trimmed.startsWith("data:")) continue;
       const jsonStr = trimmed.slice(5).trim();
       if (!jsonStr) continue;
       try {
         const evt = JSON.parse(jsonStr) as {
-          type: "delta" | "done" | "error";
+          type: "meta" | "delta" | "done" | "error";
           text?: string;
           model?: string;
+          requestId?: string;
+          reasoningLevel?: ReasoningLevel;
+          firstTokenMs?: number;
+          totalMs?: number;
+          finishReason?: string;
+          httpStatus?: number;
+          code?: string;
+          category?: AiErrorCategory;
+          retryable?: boolean;
+          retryAfterSeconds?: number;
+          partialPreserved?: boolean;
           message?: string;
         };
-        if (evt.type === "delta" && evt.text) {
+
+        if (evt.type === "meta") {
+          resolvedRequestId = evt.requestId ?? resolvedRequestId;
+          resolvedModel = evt.model ?? resolvedModel;
+          resolvedReasoningLevel = evt.reasoningLevel ?? resolvedReasoningLevel;
+          params.onStatus?.("thinking", {
+            requestId: resolvedRequestId,
+            model: resolvedModel,
+          });
+        } else if (evt.type === "delta" && evt.text) {
+          if (!gotAnyDelta) {
+            gotAnyDelta = true;
+            params.onStatus?.("streaming", {
+              requestId: resolvedRequestId,
+              model: resolvedModel,
+            });
+          }
           params.onDelta(evt.text);
         } else if (evt.type === "done") {
-          resolvedModel = evt.model;
+          resolvedModel = evt.model ?? resolvedModel;
+          resolvedRequestId = evt.requestId ?? resolvedRequestId;
+          resolvedReasoningLevel = evt.reasoningLevel ?? resolvedReasoningLevel;
+          firstTokenMs = evt.firstTokenMs;
+          totalMs = evt.totalMs;
+          finishReason = evt.finishReason;
         } else if (evt.type === "error") {
-          return { error: evt.message ?? "AI generation failed." };
+          return {
+            error: evt.message ?? "AI generation failed.",
+            requestId: evt.requestId ?? resolvedRequestId,
+            model: evt.model ?? resolvedModel,
+            status: evt.httpStatus,
+            code: evt.code,
+            category: evt.category,
+            retryable: evt.retryable,
+            retryAfterSeconds: evt.retryAfterSeconds,
+            partialPreserved: evt.partialPreserved ?? gotAnyDelta,
+          };
         }
       } catch {
         // Ignore malformed partial frame
       }
     }
+    return null;
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() ?? "";
+
+      const errResult = processBlocks(blocks);
+      if (errResult) return errResult;
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      const errResult = processBlocks([buffer]);
+      if (errResult) return errResult;
+    }
+  } catch (err) {
+    if ((err as Error).name === "AbortError") {
+      throw err;
+    }
+    return {
+      error: "Connection interrupted. Try continuing or regenerating.",
+      requestId: resolvedRequestId,
+      model: resolvedModel,
+      category: "network",
+      retryable: true,
+      partialPreserved: gotAnyDelta,
+    };
   }
 
-  return { model: resolvedModel };
+  return {
+    model: resolvedModel,
+    requestId: resolvedRequestId,
+    reasoningLevel: resolvedReasoningLevel,
+    firstTokenMs,
+    totalMs,
+    finishReason,
+    partialPreserved: gotAnyDelta,
+  };
 }
