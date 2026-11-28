@@ -33,6 +33,7 @@ function createMockReq(options: {
 }
 
 function createMockRes() {
+  const emitter = new EventEmitter();
   const headers: Record<string, string> = {};
   let bodyText = "";
   let statusCode = 200;
@@ -45,6 +46,11 @@ function createMockRes() {
       statusCode = code;
     },
     writableEnded: false,
+    writableFinished: false,
+    on: emitter.on.bind(emitter),
+    off: emitter.off.bind(emitter),
+    removeListener: emitter.removeListener.bind(emitter),
+    emit: emitter.emit.bind(emitter),
     setHeader(name: string, value: string) {
       headers[name.toLowerCase()] = value;
     },
@@ -59,6 +65,8 @@ function createMockRes() {
     end(chunk?: string | Buffer) {
       if (chunk) bodyText += chunk.toString();
       this.writableEnded = true;
+      this.writableFinished = true;
+      emitter.emit("close");
     },
     getBodyJson<T>() {
       return JSON.parse(bodyText) as T;
@@ -72,6 +80,7 @@ function createMockRes() {
   };
 
   return res as unknown as ServerResponse & {
+    emit(event: string, ...args: unknown[]): boolean;
     getBodyJson<T>(): T;
     getRawBody(): string;
     getHeaders(): Record<string, string>;
@@ -140,8 +149,9 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
     process.env.GEMINI_API_KEY = "AIzaTestFakeGeminiKeyForUnitTestsOnly123456";
     resetPreviewStoreForTests();
     setStreamTimeoutsForTests({
-      firstTokenMs: 28_000,
-      totalMs: 55_000,
+      firstTokenMs: 25_000,
+      idleChunkMs: 22_000,
+      totalMs: 54_000,
       retryBaseMs: 5,
       maxRetries: 2,
     });
@@ -158,7 +168,7 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
     }
   });
 
-  it("selects adaptive thinkingLevel per prompt complexity and omits thinkingConfig for unknown models", () => {
+  it("selects adaptive thinkingLevel including XHIGH per prompt complexity and omits thinkingConfig for unknown models", () => {
     expect(getActiveModel()).toBe("gemini-4-hydrogen");
     process.env.GEMINI_MODEL = "Gemini 4 Hydrogen";
     expect(getActiveModel()).toBe("gemini-4-hydrogen");
@@ -187,6 +197,23 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
     expect(complex.level).toBe("high");
     expect(complex.thinkingConfig).toEqual({ thinkingLevel: ThinkingLevel.HIGH });
 
+    const deepXhigh = selectReasoningProfile("gemini-4-hydrogen", [
+      {
+        role: "user",
+        content: `Perform a full architecture and security audit of this distributed algorithm:\n${"x".repeat(1900)}`,
+      },
+    ]);
+    expect(deepXhigh.level).toBe("xhigh");
+    expect(deepXhigh.thinkingConfig).toEqual({ thinkingLevel: ThinkingLevel.XHIGH });
+
+    const carbonClamped = selectReasoningProfile(
+      "gemini-4-carbon",
+      [{ role: "user", content: "Deep audit" }],
+      "xhigh"
+    );
+    expect(carbonClamped.level).toBe("high");
+    expect(carbonClamped.thinkingConfig).toEqual({ thinkingLevel: ThinkingLevel.HIGH });
+
     const flashLite = selectReasoningProfile("gemini-3.1-flash-lite", [
       { role: "user", content: "Hello there" },
     ]);
@@ -209,13 +236,14 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
     expect(trimmed[trimmed.length - 1].content).toContain("Message 23");
   });
 
-  it("classifies Gemini HTTP errors accurately and redacts secrets from safe details", () => {
+  it("classifies Gemini HTTP, timeout, overload, and mid-stream errors accurately while redacting secrets", () => {
     const err401 = classifyGeminiError({
       status: 401,
       message: "API_KEY_INVALID for key AIzaSecretKey98765432101234567890",
     });
     expect(err401.httpStatus).toBe(401);
     expect(err401.category).toBe("auth_config");
+    expect(err401.message).toBe("The AI service is not configured correctly.");
     expect(err401.safeProviderDetail).not.toContain("AIzaSecretKey");
 
     const err429 = classifyGeminiError({
@@ -225,6 +253,7 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
     expect(err429.httpStatus).toBe(429);
     expect(err429.retryable).toBe(false);
     expect(err429.retryAfterSeconds).toBe(24);
+    expect(err429.message).toBe("You have reached the current AI usage limit.");
 
     const err404 = classifyGeminiError({
       status: 404,
@@ -232,6 +261,7 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
     });
     expect(err404.httpStatus).toBe(404);
     expect(err404.category).toBe("model_unavailable");
+    expect(err404.message).toBe("The selected AI model is unavailable.");
 
     const err400 = classifyGeminiError({
       status: 400,
@@ -246,18 +276,53 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
     });
     expect(err503.httpStatus).toBe(503);
     expect(err503.retryable).toBe(true);
+    expect(err503.message).toBe("The AI service is temporarily overloaded. Please retry shortly.");
+
+    const errSocketTimeout = classifyGeminiError({
+      message: "fetch failed",
+      cause: { code: "ETIMEDOUT", message: "connect ETIMEDOUT" },
+    });
+    expect(errSocketTimeout.httpStatus).toBe(504);
+    expect(errSocketTimeout.category).toBe("timeout");
+
+    const errMidStream = classifyGeminiError(
+      new Error("terminated unexpectedly"),
+      false,
+      true
+    );
+    expect(errMidStream.httpStatus).toBe(502);
+    expect(errMidStream.category).toBe("stream_interrupted");
+    expect(errMidStream.message).toBe("Connection interrupted. You can continue or retry.");
   });
 
-  it("streams progressive SSE chunks in order and reports timing metadata", async () => {
+  it("streams progressive SSE chunks in order and ignores req close events", async () => {
     const { token, convId } = await registerTestUser("stream@averon.test");
     const capturedConfigs: Array<Record<string, unknown>> = [];
+    let abortObserved = false;
+
+    const req = createMockReq({
+      method: "POST",
+      url: "/api/ai/chat",
+      headers: { authorization: `Bearer ${token}` },
+      body: {
+        conversationId: convId,
+        messages: [{ role: "user", content: "Say hello briefly." }],
+      },
+    });
 
     setGeminiClientFactoryForTests(() => ({
       models: {
         generateContentStream: vi.fn(async (params) => {
+          const signal = (params.config as { abortSignal?: AbortSignal })?.abortSignal;
+          signal?.addEventListener("abort", () => {
+            abortObserved = true;
+          });
           capturedConfigs.push(params.config as Record<string, unknown>);
           async function* gen() {
             yield { text: "Hello " };
+            // Simulate Node req closing after body was consumed — must NOT abort SSE stream
+            req.emit("close");
+            await new Promise((r) => setTimeout(r, 10));
             yield { text: "from " };
             yield {
               text: "Averon!",
@@ -271,19 +336,9 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
     }));
 
     const res = createMockRes();
-    await aiChatHandler(
-      createMockReq({
-        method: "POST",
-        url: "/api/ai/chat",
-        headers: { authorization: `Bearer ${token}` },
-        body: {
-          conversationId: convId,
-          messages: [{ role: "user", content: "Say hello briefly." }],
-        },
-      }),
-      res
-    );
+    await aiChatHandler(req, res);
 
+    expect(abortObserved).toBe(false);
     expect(res.statusCode).toBe(200);
     expect(res.getHeaders()["content-type"]).toContain("text/event-stream");
     expect(res.getHeaders()["x-accel-buffering"]).toBe("no");
@@ -304,7 +359,48 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
     expect(typeof doneEvt?.firstTokenMs).toBe("number");
   });
 
-  it("retries transient 503 UNAVAILABLE errors with backoff and succeeds", async () => {
+  it("aborts upstream stream ONLY when client response closes prematurely before finish", async () => {
+    const { token, convId } = await registerTestUser("resclose@averon.test");
+    const res = createMockRes();
+    let aborted = false;
+
+    setGeminiClientFactoryForTests(() => ({
+      models: {
+        generateContentStream: vi.fn(async ({ config }) => {
+          const signal = (config as { abortSignal?: AbortSignal })?.abortSignal;
+          signal?.addEventListener("abort", () => {
+            aborted = true;
+          });
+          async function* gen() {
+            yield { text: "Chunk 1 " };
+            res.emit("close");
+            await new Promise((r) => setTimeout(r, 15));
+            yield { text: "Chunk 2 " };
+          }
+          return gen() as never;
+        }),
+      },
+    }));
+
+    await aiChatHandler(
+      createMockReq({
+        method: "POST",
+        url: "/api/ai/chat",
+        headers: { authorization: `Bearer ${token}` },
+        body: {
+          conversationId: convId,
+          messages: [{ role: "user", content: "Stream until close" }],
+        },
+      }),
+      res
+    );
+
+    expect(aborted).toBe(true);
+    const events = parseSseEvents(res.getRawBody());
+    expect(events.some((e) => e.type === "done")).toBe(false);
+  });
+
+  it("retries transient 503 UNAVAILABLE errors with backoff and returns 503 if exhausted", async () => {
     const { token, convId } = await registerTestUser("retry503@averon.test");
     let attempts = 0;
 
@@ -341,6 +437,35 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
     expect(res.statusCode).toBe(200);
     const events = parseSseEvents(res.getRawBody());
     expect(events.some((e) => e.type === "delta" && e.text === "Recovered cleanly.")).toBe(true);
+
+    // Exhausted 503 after maxRetries (2 -> 3 attempts total)
+    let failAttempts = 0;
+    setGeminiClientFactoryForTests(() => ({
+      models: {
+        generateContentStream: vi.fn(async () => {
+          failAttempts++;
+          throw { status: 503, message: "UNAVAILABLE: Still overloaded" };
+        }),
+      },
+    }));
+    const failRes = createMockRes();
+    await aiChatHandler(
+      createMockReq({
+        method: "POST",
+        url: "/api/ai/chat",
+        headers: { authorization: `Bearer ${token}` },
+        body: {
+          conversationId: convId,
+          messages: [{ role: "user", content: "Ping again" }],
+        },
+      }),
+      failRes
+    );
+    expect(failAttempts).toBe(3);
+    expect(failRes.statusCode).toBe(503);
+    expect(failRes.getBodyJson<{ error: string }>().error).toBe(
+      "The AI service is temporarily overloaded. Please retry shortly."
+    );
   });
 
   it("does NOT retry 429 RESOURCE_EXHAUSTED and propagates Retry-After + structured JSON", async () => {
@@ -381,17 +506,101 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
       category: string;
       retryAfterSeconds: number;
       requestId: string;
+      error: string;
     }>();
     expect(body.code).toBe("RESOURCE_EXHAUSTED");
     expect(body.category).toBe("rate_limit");
     expect(body.retryAfterSeconds).toBe(19);
+    expect(body.error).toBe("You have reached the current AI usage limit.");
     expect(body.requestId).toMatch(/^req_/);
+  });
+
+  it("keeps active multi-chunk streams alive past idleChunkMs when chunks keep arriving, but aborts truly stalled streams", async () => {
+    const { token, convId } = await registerTestUser("idletimeout@averon.test");
+    setStreamTimeoutsForTests({
+      firstTokenMs: 120,
+      idleChunkMs: 65,
+      totalMs: 400,
+      retryBaseMs: 5,
+      maxRetries: 0,
+    });
+
+    // Active stream: 3 chunks spaced 35ms apart (> idleChunkMs total 105ms, each gap < 65ms)
+    setGeminiClientFactoryForTests(() => ({
+      models: {
+        generateContentStream: vi.fn(async () => {
+          async function* gen() {
+            yield { text: "A " };
+            await new Promise((r) => setTimeout(r, 35));
+            yield { text: "B " };
+            await new Promise((r) => setTimeout(r, 35));
+            yield { text: "C", candidates: [{ finishReason: "STOP" }] };
+          }
+          return gen() as never;
+        }),
+      },
+    }));
+
+    const activeRes = createMockRes();
+    await aiChatHandler(
+      createMockReq({
+        method: "POST",
+        url: "/api/ai/chat",
+        headers: { authorization: `Bearer ${token}` },
+        body: {
+          conversationId: convId,
+          messages: [{ role: "user", content: "Steady stream" }],
+        },
+      }),
+      activeRes
+    );
+    const activeEvents = parseSseEvents(activeRes.getRawBody());
+    expect(activeEvents.some((e) => e.type === "done")).toBe(true);
+
+    // Stalled mid-stream: emits 1 chunk then hangs past idleChunkMs
+    setGeminiClientFactoryForTests(() => ({
+      models: {
+        generateContentStream: vi.fn(async ({ config }) => {
+          const signal = (config as { abortSignal?: AbortSignal })?.abortSignal;
+          async function* gen() {
+            yield { text: "Initial part " };
+            await new Promise((_, reject) => {
+              signal?.addEventListener("abort", () => {
+                reject(new DOMException("Aborted", "AbortError"));
+              });
+            });
+          }
+          return gen() as never;
+        }),
+      },
+    }));
+
+    const stalledRes = createMockRes();
+    await aiChatHandler(
+      createMockReq({
+        method: "POST",
+        url: "/api/ai/chat",
+        headers: { authorization: `Bearer ${token}` },
+        body: {
+          conversationId: convId,
+          messages: [{ role: "user", content: "Stall after chunk" }],
+        },
+      }),
+      stalledRes
+    );
+
+    const stalledEvents = parseSseEvents(stalledRes.getRawBody());
+    const errEvt = stalledEvents.find((e) => e.type === "error");
+    expect(errEvt?.code).toBe("DEADLINE_EXCEEDED");
+    expect(errEvt?.continuable).toBe(true);
+    expect(errEvt?.partialPreserved).toBe(true);
   });
 
   it("returns 504 DEADLINE_EXCEEDED when first token exceeds timeout budget", async () => {
     const { token, convId } = await registerTestUser("timeout504@averon.test");
     setStreamTimeoutsForTests({
       firstTokenMs: 25,
+      idleChunkMs: 25,
       totalMs: 200,
       retryBaseMs: 5,
       maxRetries: 0,
@@ -431,6 +640,45 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
     expect(body.code).toBe("DEADLINE_EXCEEDED");
     expect(body.category).toBe("timeout");
     expect(body.retryable).toBe(true);
+  });
+
+  it("preserves partial output and marks continuable on mid-stream network error", async () => {
+    const { token, convId } = await registerTestUser("middrop@averon.test");
+
+    setGeminiClientFactoryForTests(() => ({
+      models: {
+        generateContentStream: vi.fn(async () => {
+          async function* gen() {
+            yield { text: "Partial insight " };
+            throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+          }
+          return gen() as never;
+        }),
+      },
+    }));
+
+    const res = createMockRes();
+    await aiChatHandler(
+      createMockReq({
+        method: "POST",
+        url: "/api/ai/chat",
+        headers: { authorization: `Bearer ${token}` },
+        body: {
+          conversationId: convId,
+          messages: [{ role: "user", content: "Drop mid-stream" }],
+        },
+      }),
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    const events = parseSseEvents(res.getRawBody());
+    expect(events.some((e) => e.type === "delta" && e.text === "Partial insight ")).toBe(true);
+    const errEvt = events.find((e) => e.type === "error");
+    expect(errEvt?.category).toBe("stream_interrupted");
+    expect(errEvt?.continuable).toBe(true);
+    expect(errEvt?.partialPreserved).toBe(true);
+    expect(errEvt?.message).toBe("Connection interrupted. You can continue or retry.");
   });
 
   it("handles SAFETY-blocked or empty stream candidates without false completion", async () => {
@@ -541,18 +789,21 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
       ok: boolean;
       configuredModel: string;
       resolvedModelName: string;
+      supportedThinkingLevels: string[];
       supportedActions: string[];
     }>();
     expect(diag.ok).toBe(true);
     expect(diag.configuredModel).toBe("gemini-4-hydrogen");
     expect(diag.resolvedModelName).toBe("models/gemini-4-hydrogen");
+    expect(diag.supportedThinkingLevels).toEqual(["LOW", "MEDIUM", "HIGH", "XHIGH"]);
     expect(okRes.getRawBody()).not.toContain("AIzaTestFakeGeminiKey");
   });
 
-  it("client streamChatCompletion preserves partial response on mid-stream network failure and propagates HTTP status details", async () => {
+  it("client streamChatCompletion handles split SSE chunks, treats EOF without done as interrupted, and preserves partial output", async () => {
     const encoder = new TextEncoder();
+    // 1. Mid-stream socket hang up preserves partial
     let readCount = 0;
-    const mockFetch = vi.fn(async () => {
+    const mockFetchDrop = vi.fn(async () => {
       return new Response(
         new ReadableStream({
           pull(controller) {
@@ -572,15 +823,15 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
         { status: 200, headers: { "Content-Type": "text/event-stream" } }
       );
     });
-    vi.stubGlobal("fetch", mockFetch);
+    vi.stubGlobal("fetch", mockFetchDrop);
 
     let collected = "";
     const phases: string[] = [];
-    const controller = new AbortController();
-    const result = await streamChatCompletion({
+    const controller1 = new AbortController();
+    const resultDrop = await streamChatCompletion({
       conversationId: "conv-1",
       messages: [{ role: "user", content: "Hello" }],
-      signal: controller.signal,
+      signal: controller1.signal,
       onStatus: (p) => phases.push(p),
       onDelta: (d) => {
         collected += d;
@@ -590,9 +841,45 @@ describe("Averon AI Gemini Integration, Streaming & Error Resilience", () => {
     expect(collected).toBe("Partial answer ");
     expect(phases[0]).toBe("thinking");
     expect(phases[phases.length - 1]).toBe("streaming");
-    expect(result.error).toContain("Connection interrupted");
-    expect(result.requestId).toBe("req_netdrop123");
-    expect(result.retryable).toBe(true);
-    expect(result.partialPreserved).toBe(true);
+    expect(resultDrop.error).toContain("Connection interrupted");
+    expect(resultDrop.requestId).toBe("req_netdrop123");
+    expect(resultDrop.retryable).toBe(true);
+    expect(resultDrop.continuable).toBe(true);
+    expect(resultDrop.partialPreserved).toBe(true);
+
+    // 2. Clean EOF WITHOUT terminal `done` frame -> must be marked interrupted, NOT completed
+    const mockFetchNoDone = vi.fn(async () => {
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'data: {"type":"meta","requestId":"req_nodone","model":"gemini-4-hydrogen"}\n\ndata: {"type":"delta","text":"Half '
+              )
+            );
+            controller.enqueue(encoder.encode('sentence"}\n\n'));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } }
+      );
+    });
+    vi.stubGlobal("fetch", mockFetchNoDone);
+
+    let splitCollected = "";
+    const controller2 = new AbortController();
+    const resultNoDone = await streamChatCompletion({
+      conversationId: "conv-1",
+      messages: [{ role: "user", content: "Hello" }],
+      signal: controller2.signal,
+      onDelta: (d) => {
+        splitCollected += d;
+      },
+    });
+
+    expect(splitCollected).toBe("Half sentence");
+    expect(resultNoDone.error).toContain("Connection interrupted");
+    expect(resultNoDone.continuable).toBe(true);
+    expect(resultNoDone.partialPreserved).toBe(true);
   });
 });

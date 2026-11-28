@@ -76,7 +76,7 @@ export interface HealthStatus {
   geminiConfigured: boolean;
 }
 
-export type ReasoningLevel = "low" | "medium" | "high";
+export type ReasoningLevel = "low" | "medium" | "high" | "xhigh";
 
 export type StreamPhase = "idle" | "sending" | "thinking" | "streaming";
 
@@ -89,6 +89,7 @@ export type AiErrorCategory =
   | "server_error"
   | "timeout"
   | "network"
+  | "stream_interrupted"
   | "empty_response"
   | "forbidden";
 
@@ -105,6 +106,7 @@ export interface StreamCompletionResult {
   status?: number;
   retryAfterSeconds?: number;
   retryable?: boolean;
+  continuable?: boolean;
   partialPreserved?: boolean;
   authExpired?: boolean;
 }

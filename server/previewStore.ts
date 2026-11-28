@@ -390,7 +390,8 @@ export function updatePreviewMessageContent(
   userId: string,
   conversationId: string,
   messageId: string,
-  content: string
+  content: string,
+  status?: "completed" | "stopped" | "error"
 ): PreviewMessage | null {
   const conv = getPreviewConversation(userId, conversationId);
   if (!conv) return null;
@@ -402,6 +403,9 @@ export function updatePreviewMessageContent(
   );
   if (!msg) return null;
   msg.content = content.trim();
+  if (status) {
+    msg.status = status;
+  }
   conv.updatedAt = new Date().toISOString();
   persistStore();
   return msg;

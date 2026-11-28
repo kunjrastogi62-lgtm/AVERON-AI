@@ -39,6 +39,8 @@ export default defineConfig(() => {
             if (
               id.includes('react-markdown') ||
               id.includes('remark-') ||
+              id.includes('rehype-') ||
+              id.includes('katex') ||
               id.includes('unified') ||
               id.includes('micromark') ||
               id.includes('mdast') ||

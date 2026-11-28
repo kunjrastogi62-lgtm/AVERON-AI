@@ -236,3 +236,26 @@
   border-top: 1px solid var(--border-hairline);
   margin: 1.25rem 0;
 }
+
+/* KaTeX math rendering for dark theme & mobile responsiveness */
+.averon-prose .katex {
+  color: var(--text-primary);
+  font-size: 1.02em;
+}
+
+.averon-prose .katex-display {
+  margin: 0.9rem 0;
+  padding: 0.65rem 0.85rem;
+  border-radius: 0.625rem;
+  background: rgba(11, 15, 23, 0.72);
+  border: 1px solid var(--border-hairline);
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
+}
+
+.averon-prose .katex-display > .katex {
+  display: inline-block;
+  min-width: max-content;
+}

@@ -530,7 +530,10 @@ export async function handlePreviewRouter(
       return true;
     }
     const parsed = z
-      .object({ content: z.string().trim().min(1).max(32000) })
+      .object({
+        content: z.string().trim().min(1).max(32000),
+        status: z.enum(["completed", "stopped", "error"]).optional(),
+      })
       .safeParse(rawBody);
     if (!parsed.success) {
       sendJson(res, 400, { error: "Message content cannot be empty." });
@@ -540,7 +543,8 @@ export async function handlePreviewRouter(
       caller.userId,
       convId,
       msgId,
-      parsed.data.content
+      parsed.data.content,
+      parsed.data.status
     );
     if (!updated) {
       sendJson(res, 404, { error: "Message not found." });

@@ -49,7 +49,7 @@ const attachmentSchema = z.object({
 export const chatRequestSchema = z.object({
   conversationId: z.string().min(1).max(120).optional(),
   model: z.string().trim().min(1).max(80).optional(),
-  reasoningLevel: z.enum(["low", "medium", "high"]).optional(),
+  reasoningLevel: z.enum(["low", "medium", "high", "xhigh"]).optional(),
   messages: z
     .array(
       z.object({
@@ -62,7 +62,7 @@ export const chatRequestSchema = z.object({
   attachments: z.array(attachmentSchema).max(3).optional(),
 });
 
-export type ReasoningLevel = "low" | "medium" | "high";
+export type ReasoningLevel = "low" | "medium" | "high" | "xhigh";
 
 export type GeminiErrorCategory =
   | "auth_config"
@@ -71,6 +71,7 @@ export type GeminiErrorCategory =
   | "bad_request"
   | "server_error"
   | "timeout"
+  | "stream_interrupted"
   | "empty_response";
 
 export interface ClassifiedGeminiError {
@@ -86,14 +87,16 @@ export interface ClassifiedGeminiError {
 
 interface StreamTimeouts {
   firstTokenMs: number;
+  idleChunkMs: number;
   totalMs: number;
   retryBaseMs: number;
   maxRetries: number;
 }
 
 let streamTimeouts: StreamTimeouts = {
-  firstTokenMs: 28_000,
-  totalMs: 55_000,
+  firstTokenMs: 25_000,
+  idleChunkMs: 22_000,
+  totalMs: 54_000,
   retryBaseMs: 450,
   maxRetries: 2,
 };
@@ -102,8 +105,9 @@ export function setStreamTimeoutsForTests(
   overrides?: Partial<StreamTimeouts>
 ): void {
   streamTimeouts = {
-    firstTokenMs: 28_000,
-    totalMs: 55_000,
+    firstTokenMs: 25_000,
+    idleChunkMs: 22_000,
+    totalMs: 54_000,
     retryBaseMs: 450,
     maxRetries: 2,
     ...overrides,
@@ -141,7 +145,8 @@ function getGeminiClient(apiKey: string): GeminiLikeClient {
   cachedGeminiClient = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 50_000,
+      // Strictly exceed server totalMs (54s) so server AbortController always controls timeout cleanly
+      timeout: 57_000,
       headers: {
         "User-Agent": "aistudio-build",
       },
@@ -232,33 +237,54 @@ export function selectReasoningProfile(
   } else {
     const complexPattern =
       /```|\b(architect|architecture|debug|proof|prove|theorem|algorithm|optimize|refactor|security audit|step[- ]by[- ]step|compare|trade-?offs?|implement|typescript|sql|regex)\b/i;
-    if (lastUserMsg.length > 700 || complexPattern.test(lastUserMsg)) {
+    if (lastUserMsg.length > 1800 && complexPattern.test(lastUserMsg)) {
+      level = "xhigh";
+    } else if (lastUserMsg.length > 700 || complexPattern.test(lastUserMsg)) {
       level = "high";
-    } else if (lastUserMsg.length <= 180 && messages.length <= 4 && !lastUserMsg.includes("\n")) {
+    } else if (
+      lastUserMsg.length <= 220 &&
+      messages.length <= 4 &&
+      !lastUserMsg.includes("\n")
+    ) {
       level = "low";
     } else {
       level = "medium";
     }
   }
 
-  if (GEMINI_4_MODELS.has(model)) {
+  // Only gemini-4-hydrogen and gemini-4-neon support ThinkingLevel.XHIGH
+  if (model === "gemini-4-hydrogen" || model === "gemini-4-neon") {
     const mapped =
       level === "low"
         ? ThinkingLevel.LOW
-        : level === "high"
-          ? ThinkingLevel.HIGH
-          : ThinkingLevel.MEDIUM;
+        : level === "xhigh"
+          ? ThinkingLevel.XHIGH
+          : level === "high"
+            ? ThinkingLevel.HIGH
+            : ThinkingLevel.MEDIUM;
     return { level, thinkingConfig: { thinkingLevel: mapped } };
   }
 
-  if (model === "gemini-3.1-flash-lite") {
+  if (GEMINI_4_MODELS.has(model)) {
+    const clamped: ReasoningLevel = level === "xhigh" ? "high" : level;
     const mapped =
-      level === "low"
+      clamped === "low"
+        ? ThinkingLevel.LOW
+        : clamped === "high"
+          ? ThinkingLevel.HIGH
+          : ThinkingLevel.MEDIUM;
+    return { level: clamped, thinkingConfig: { thinkingLevel: mapped } };
+  }
+
+  if (model === "gemini-3.1-flash-lite") {
+    const clamped: ReasoningLevel = level === "xhigh" ? "high" : level;
+    const mapped =
+      clamped === "low"
         ? ThinkingLevel.MINIMAL
-        : level === "high"
+        : clamped === "high"
           ? ThinkingLevel.MEDIUM
           : ThinkingLevel.LOW;
-    return { level, thinkingConfig: { thinkingLevel: mapped } };
+    return { level: clamped, thinkingConfig: { thinkingLevel: mapped } };
   }
 
   // Do not attach thinkingConfig to unknown or non-Gemini-3/4 models
@@ -448,7 +474,8 @@ function extractRetryDelaySeconds(raw: string): number | undefined {
 
 export function classifyGeminiError(
   err: unknown,
-  timedOut = false
+  timedOut = false,
+  midStream = false
 ): ClassifiedGeminiError {
   if (timedOut) {
     return {
@@ -457,7 +484,8 @@ export function classifyGeminiError(
       providerStatus: "DEADLINE_EXCEEDED",
       category: "timeout",
       retryable: true,
-      message: "The response took too long. Your conversation has been preserved.",
+      message:
+        "The AI response took too long. Your partial response has been preserved.",
     };
   }
 
@@ -468,9 +496,15 @@ export function classifyGeminiError(
           code?: number | string;
           name?: string;
           message?: string;
+          cause?: { code?: string; message?: string };
           error?: { code?: number; status?: string; message?: string };
         })
       : {};
+
+  const causeText =
+    obj.cause && typeof obj.cause === "object"
+      ? `${obj.cause.code ?? ""} ${obj.cause.message ?? ""}`.trim()
+      : "";
 
   const rawMessage =
     obj.error?.message ||
@@ -504,12 +538,13 @@ export function classifyGeminiError(
   const providerStatus =
     obj.error?.status ||
     parsedNested?.error?.status ||
-    (typeof obj.code === "string" ? obj.code : undefined);
+    (typeof obj.code === "string" ? obj.code : undefined) ||
+    (typeof obj.cause?.code === "string" ? obj.cause.code : undefined);
 
   const effectiveMessage =
     parsedNested?.error?.message || obj.error?.message || rawMessage;
-  const upper = `${providerStatus ?? ""} ${effectiveMessage}`.toUpperCase();
-  const safeDetail = sanitizeProviderDetail(effectiveMessage);
+  const upper = `${providerStatus ?? ""} ${effectiveMessage} ${causeText}`.toUpperCase();
+  const safeDetail = sanitizeProviderDetail(`${effectiveMessage} ${causeText}`.trim());
 
   if (
     numericStatus === 401 ||
@@ -523,8 +558,7 @@ export function classifyGeminiError(
       providerStatus: providerStatus ?? "UNAUTHENTICATED",
       category: "auth_config",
       retryable: false,
-      message:
-        "Gemini API credentials are missing or invalid. Please check GEMINI_API_KEY configuration.",
+      message: "The AI service is not configured correctly.",
       safeProviderDetail: safeDetail,
     };
   }
@@ -536,8 +570,7 @@ export function classifyGeminiError(
       providerStatus: providerStatus ?? "PERMISSION_DENIED",
       category: "auth_config",
       retryable: false,
-      message:
-        "The configured Gemini API key does not have permission for this model or request.",
+      message: "The AI service is not configured correctly.",
       safeProviderDetail: safeDetail,
     };
   }
@@ -554,17 +587,13 @@ export function classifyGeminiError(
       providerStatus: providerStatus ?? "NOT_FOUND",
       category: "model_unavailable",
       retryable: false,
-      message: "The selected AI model is currently unavailable.",
+      message: "The selected AI model is unavailable.",
       safeProviderDetail: safeDetail,
     };
   }
 
   if (numericStatus === 429 || upper.includes("RESOURCE_EXHAUSTED")) {
     const retryAfterSeconds = extractRetryDelaySeconds(effectiveMessage);
-    const isQuota =
-      upper.includes("QUOTA") ||
-      upper.includes("DAILY") ||
-      upper.includes("BILLING");
     return {
       httpStatus: 429,
       code: "RESOURCE_EXHAUSTED",
@@ -572,9 +601,7 @@ export function classifyGeminiError(
       category: "rate_limit",
       retryable: false,
       retryAfterSeconds,
-      message: isQuota
-        ? "You have reached the current AI request limit or quota. Please try again later."
-        : "You have reached the current AI request limit. Please try again later.",
+      message: "You have reached the current AI usage limit.",
       safeProviderDetail: safeDetail,
     };
   }
@@ -598,6 +625,7 @@ export function classifyGeminiError(
   if (
     numericStatus === 504 ||
     upper.includes("DEADLINE_EXCEEDED") ||
+    upper.includes("ETIMEDOUT") ||
     upper.includes("TIMEOUT") ||
     obj.name === "TimeoutError"
   ) {
@@ -607,7 +635,8 @@ export function classifyGeminiError(
       providerStatus: providerStatus ?? "DEADLINE_EXCEEDED",
       category: "timeout",
       retryable: true,
-      message: "The response took too long. Your conversation has been preserved.",
+      message:
+        "The AI response took too long. Your partial response has been preserved.",
       safeProviderDetail: safeDetail,
     };
   }
@@ -615,10 +644,7 @@ export function classifyGeminiError(
   if (
     numericStatus === 503 ||
     upper.includes("UNAVAILABLE") ||
-    upper.includes("OVERLOADED") ||
-    upper.includes("ECONNRESET") ||
-    upper.includes("ETIMEDOUT") ||
-    upper.includes("FETCH FAILED")
+    upper.includes("OVERLOADED")
   ) {
     return {
       httpStatus: 503,
@@ -626,7 +652,31 @@ export function classifyGeminiError(
       providerStatus: providerStatus ?? "UNAVAILABLE",
       category: "server_error",
       retryable: true,
-      message: "The AI service is temporarily unavailable. Please retry.",
+      message: "The AI service is temporarily overloaded. Please retry shortly.",
+      safeProviderDetail: safeDetail,
+    };
+  }
+
+  if (
+    midStream ||
+    obj.name === "AbortError" ||
+    upper.includes("ECONNRESET") ||
+    upper.includes("ENOTFOUND") ||
+    upper.includes("EPIPE") ||
+    upper.includes("UND_ERR") ||
+    upper.includes("ERR_SSL") ||
+    upper.includes("TLS") ||
+    upper.includes("TERMINATED") ||
+    upper.includes("SOCKET HANG UP") ||
+    upper.includes("FETCH FAILED")
+  ) {
+    return {
+      httpStatus: 502,
+      code: providerStatus ?? "STREAM_INTERRUPTED",
+      providerStatus: providerStatus ?? "STREAM_INTERRUPTED",
+      category: "stream_interrupted",
+      retryable: true,
+      message: "Connection interrupted. You can continue or retry.",
       safeProviderDetail: safeDetail,
     };
   }
@@ -636,8 +686,8 @@ export function classifyGeminiError(
     code: providerStatus ?? "INTERNAL",
     providerStatus: providerStatus ?? "INTERNAL",
     category: "server_error",
-    retryable: false,
-    message: "The AI service encountered an unexpected error. Please retry.",
+    retryable: true,
+    message: "The AI service encountered an unexpected error. Please retry shortly.",
     safeProviderDetail: safeDetail,
   };
 }
@@ -652,15 +702,33 @@ function sendJsonError(
   res.end(JSON.stringify(body));
 }
 
+function hashUserId(userId: string): string {
+  return crypto.createHash("sha256").update(userId).digest("hex").slice(0, 12);
+}
+
 function logSafeAiTelemetry(entry: {
   requestId: string;
+  userHash?: string;
   model: string;
   reasoningLevel: ReasoningLevel;
   startTimeIso: string;
   firstTokenMs: number | null;
   totalMs: number;
   chunksReceived: number;
+  outputChars: number;
+  finishReason?: string;
   streamCompleted: boolean;
+  outputStarted: boolean;
+  clientDisconnected: boolean;
+  retryCount: number;
+  failureStage:
+    | "completed"
+    | "validation"
+    | "pre_stream"
+    | "mid_stream"
+    | "empty_stream"
+    | "timeout"
+    | "client_disconnect";
   httpStatus: number;
   code?: string;
   providerStatus?: string;
@@ -684,6 +752,19 @@ function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
     };
     signal.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+function getSupportedThinkingLevelsForModel(model: string): string[] {
+  if (model === "gemini-4-hydrogen" || model === "gemini-4-neon") {
+    return ["LOW", "MEDIUM", "HIGH", "XHIGH"];
+  }
+  if (GEMINI_4_MODELS.has(model)) {
+    return ["LOW", "MEDIUM", "HIGH"];
+  }
+  if (model === "gemini-3.1-flash-lite") {
+    return ["MINIMAL", "LOW", "MEDIUM", "HIGH"];
+  }
+  return [];
 }
 
 export async function handleAiDiagnostics(
@@ -714,7 +795,7 @@ export async function handleAiDiagnostics(
       requestId,
       model,
       category: "auth_config",
-      error: "Gemini API key is not configured on the server.",
+      error: "The AI service is not configured correctly.",
     });
     return;
   }
@@ -740,6 +821,7 @@ export async function handleAiDiagnostics(
           resolvedModelName: info.name ?? model,
           displayName: info.displayName,
           supportedActions: info.supportedActions ?? [],
+          supportedThinkingLevels: getSupportedThinkingLevelsForModel(model),
           latencyMs: Date.now() - startedAt,
         })
       );
@@ -753,13 +835,15 @@ export async function handleAiDiagnostics(
         ok: true,
         requestId,
         configuredModel: model,
+        supportedThinkingLevels: getSupportedThinkingLevelsForModel(model),
         latencyMs: Date.now() - startedAt,
       })
     );
   } catch (err) {
     const classified = classifyGeminiError(
       err,
-      controller.signal.aborted
+      controller.signal.aborted,
+      false
     );
     sendJsonError(res, classified.httpStatus, {
       ok: false,
@@ -952,26 +1036,46 @@ export async function handleChatStream(
 
   const ai = getGeminiClient(apiKey);
   const abortController = new AbortController();
-  let clientClosed = false;
-  let timedOutPhase: "first_token" | "total" | null = null;
+  const userHash = hashUserId(caller.userId);
+  let clientDisconnected = false;
+  let streamEndedNormally = false;
+  let timedOutPhase: "first_token" | "idle" | "total" | null = null;
   let firstTokenMs: number | null = null;
   let chunksReceived = 0;
+  let outputChars = 0;
+  let retryCount = 0;
 
-  const onReqClose = () => {
-    clientClosed = true;
-    abortController.abort();
+  // Listen on response close (NOT req.on("close")), and distinguish abnormal disconnect from normal response completion
+  const onResClose = () => {
+    if (!streamEndedNormally && !res.writableFinished) {
+      clientDisconnected = true;
+      abortController.abort();
+    }
   };
-  req.on("close", onReqClose);
+  (res as { on?: (ev: string, fn: () => void) => void }).on?.("close", onResClose);
+
+  let idleChunkTimer: ReturnType<typeof setTimeout> | null = null;
+  const resetIdleChunkTimer = () => {
+    if (idleChunkTimer) {
+      clearTimeout(idleChunkTimer);
+    }
+    idleChunkTimer = setTimeout(() => {
+      if (!clientDisconnected && !streamEndedNormally) {
+        timedOutPhase = "idle";
+        abortController.abort();
+      }
+    }, streamTimeouts.idleChunkMs);
+  };
 
   const firstTokenTimer = setTimeout(() => {
-    if (chunksReceived === 0 && !clientClosed) {
+    if (chunksReceived === 0 && !clientDisconnected && !streamEndedNormally) {
       timedOutPhase = "first_token";
       abortController.abort();
     }
   }, streamTimeouts.firstTokenMs);
 
   const totalTimer = setTimeout(() => {
-    if (!clientClosed) {
+    if (!clientDisconnected && !streamEndedNormally) {
       timedOutPhase = "total";
       abortController.abort();
     }
@@ -979,8 +1083,20 @@ export async function handleChatStream(
 
   const cleanupTimersAndListeners = () => {
     clearTimeout(firstTokenTimer);
+    if (idleChunkTimer) {
+      clearTimeout(idleChunkTimer);
+      idleChunkTimer = null;
+    }
     clearTimeout(totalTimer);
-    req.off?.("close", onReqClose);
+    const emitter = res as {
+      off?: (ev: string, fn: () => void) => void;
+      removeListener?: (ev: string, fn: () => void) => void;
+    };
+    if (emitter.off) {
+      emitter.off("close", onResClose);
+    } else if (emitter.removeListener) {
+      emitter.removeListener("close", onResClose);
+    }
   };
 
   try {
@@ -1010,18 +1126,42 @@ export async function handleChatStream(
         });
         break;
       } catch (err) {
-        if (clientClosed) {
-          cleanupTimersAndListeners();
+        if (clientDisconnected) {
+          logSafeAiTelemetry({
+            requestId,
+            userHash,
+            model,
+            reasoningLevel: reasoningProfile.level,
+            startTimeIso,
+            firstTokenMs: null,
+            totalMs: Date.now() - startedAt,
+            chunksReceived: 0,
+            outputChars: 0,
+            streamCompleted: false,
+            outputStarted: false,
+            clientDisconnected: true,
+            retryCount,
+            failureStage: "client_disconnect",
+            httpStatus: 499,
+            code: "CLIENT_ABORTED",
+          });
           return;
         }
         const classified = classifyGeminiError(
           err,
-          timedOutPhase !== null
+          timedOutPhase !== null,
+          false
         );
-        if (classified.retryable && attempt < streamTimeouts.maxRetries && !timedOutPhase) {
+        if (
+          classified.httpStatus === 503 &&
+          classified.retryable &&
+          attempt < streamTimeouts.maxRetries &&
+          !timedOutPhase
+        ) {
           const jitter = Math.floor(Math.random() * 180);
           const delayMs = streamTimeouts.retryBaseMs * Math.pow(2, attempt) + jitter;
           attempt++;
+          retryCount = attempt;
           try {
             await sleepWithSignal(delayMs, abortController.signal);
             continue;
@@ -1033,13 +1173,19 @@ export async function handleChatStream(
         const totalMs = Date.now() - startedAt;
         logSafeAiTelemetry({
           requestId,
+          userHash,
           model,
           reasoningLevel: reasoningProfile.level,
           startTimeIso,
           firstTokenMs: null,
           totalMs,
           chunksReceived: 0,
+          outputChars: 0,
           streamCompleted: false,
+          outputStarted: false,
+          clientDisconnected: false,
+          retryCount,
+          failureStage: timedOutPhase ? "timeout" : "pre_stream",
           httpStatus: classified.httpStatus,
           code: classified.code,
           providerStatus: classified.providerStatus,
@@ -1059,20 +1205,18 @@ export async function handleChatStream(
           retryable: classified.retryable,
           retryAfterSeconds: classified.retryAfterSeconds,
         });
-        cleanupTimersAndListeners();
         return;
       }
     }
 
     if (!stream) {
       sendJsonError(res, 503, {
-        error: "The AI service is temporarily unavailable. Please retry.",
+        error: "The AI service is temporarily overloaded. Please retry shortly.",
         requestId,
         model,
         category: "server_error",
         retryable: true,
       });
-      cleanupTimersAndListeners();
       return;
     }
 
@@ -1103,7 +1247,7 @@ export async function handleChatStream(
       | undefined;
 
     for await (const chunk of stream) {
-      if (clientClosed || res.writableEnded) break;
+      if (clientDisconnected || res.writableEnded) break;
 
       const chunkFinish = chunk.candidates?.[0]?.finishReason;
       if (chunkFinish) {
@@ -1119,23 +1263,32 @@ export async function handleChatStream(
           firstTokenMs = Date.now() - startedAt;
           clearTimeout(firstTokenTimer);
         }
+        resetIdleChunkTimer();
         chunksReceived++;
+        outputChars += text.length;
         res.write(`data: ${JSON.stringify({ type: "delta", text })}\n\n`);
       }
     }
 
     const totalMs = Date.now() - startedAt;
 
-    if (clientClosed || res.writableEnded) {
+    if (clientDisconnected || res.writableEnded) {
       logSafeAiTelemetry({
         requestId,
+        userHash,
         model,
         reasoningLevel: reasoningProfile.level,
         startTimeIso,
         firstTokenMs,
         totalMs,
         chunksReceived,
+        outputChars,
+        finishReason,
         streamCompleted: false,
+        outputStarted: chunksReceived > 0,
+        clientDisconnected: true,
+        retryCount,
+        failureStage: "client_disconnect",
         httpStatus: 200,
         code: "CLIENT_ABORTED",
       });
@@ -1145,16 +1298,24 @@ export async function handleChatStream(
     if (timedOutPhase !== null) {
       logSafeAiTelemetry({
         requestId,
+        userHash,
         model,
         reasoningLevel: reasoningProfile.level,
         startTimeIso,
         firstTokenMs,
         totalMs,
         chunksReceived,
+        outputChars,
+        finishReason,
         streamCompleted: false,
+        outputStarted: chunksReceived > 0,
+        clientDisconnected: false,
+        retryCount,
+        failureStage: "timeout",
         httpStatus: 504,
         code: "DEADLINE_EXCEEDED",
       });
+      streamEndedNormally = true;
       res.write(
         `data: ${JSON.stringify({
           type: "error",
@@ -1164,9 +1325,10 @@ export async function handleChatStream(
           code: "DEADLINE_EXCEEDED",
           category: "timeout",
           retryable: true,
+          continuable: chunksReceived > 0,
           partialPreserved: chunksReceived > 0,
           message:
-            "The response took too long. Your conversation has been preserved.",
+            "The AI response took too long. Your partial response has been preserved.",
         })}\n\n`
       );
       res.end();
@@ -1182,17 +1344,25 @@ export async function handleChatStream(
 
       logSafeAiTelemetry({
         requestId,
+        userHash,
         model,
         reasoningLevel: reasoningProfile.level,
         startTimeIso,
         firstTokenMs: null,
         totalMs,
         chunksReceived: 0,
+        outputChars: 0,
+        finishReason,
         streamCompleted: false,
+        outputStarted: false,
+        clientDisconnected: false,
+        retryCount,
+        failureStage: "empty_stream",
         httpStatus: 502,
         code: blockedReason,
       });
 
+      streamEndedNormally = true;
       res.write(
         `data: ${JSON.stringify({
           type: "error",
@@ -1202,6 +1372,7 @@ export async function handleChatStream(
           code: blockedReason,
           category: "empty_response",
           retryable: finishReason !== "SAFETY" && finishReason !== "RECITATION",
+          continuable: false,
           message: blockedMessage,
         })}\n\n`
       );
@@ -1211,17 +1382,25 @@ export async function handleChatStream(
 
     logSafeAiTelemetry({
       requestId,
+      userHash,
       model,
       reasoningLevel: reasoningProfile.level,
       startTimeIso,
       firstTokenMs,
       totalMs,
       chunksReceived,
+      outputChars,
+      finishReason,
       streamCompleted: true,
+      outputStarted: true,
+      clientDisconnected: false,
+      retryCount,
+      failureStage: "completed",
       httpStatus: 200,
       code: finishReason ?? "STOP",
     });
 
+    streamEndedNormally = true;
     res.write(
       `data: ${JSON.stringify({
         type: "done",
@@ -1236,25 +1415,57 @@ export async function handleChatStream(
     );
     res.end();
   } catch (err) {
-    if (clientClosed || res.writableEnded) return;
+    if (clientDisconnected || res.writableEnded) {
+      logSafeAiTelemetry({
+        requestId,
+        userHash,
+        model,
+        reasoningLevel: reasoningProfile.level,
+        startTimeIso,
+        firstTokenMs,
+        totalMs: Date.now() - startedAt,
+        chunksReceived,
+        outputChars,
+        streamCompleted: false,
+        outputStarted: chunksReceived > 0,
+        clientDisconnected: true,
+        retryCount,
+        failureStage: "client_disconnect",
+        httpStatus: 200,
+        code: "CLIENT_ABORTED",
+      });
+      return;
+    }
+
     const totalMs = Date.now() - startedAt;
-    const classified = classifyGeminiError(err, timedOutPhase !== null);
+    const classified = classifyGeminiError(
+      err,
+      timedOutPhase !== null,
+      chunksReceived > 0
+    );
 
     logSafeAiTelemetry({
       requestId,
+      userHash,
       model,
       reasoningLevel: reasoningProfile.level,
       startTimeIso,
       firstTokenMs,
       totalMs,
       chunksReceived,
+      outputChars,
       streamCompleted: false,
+      outputStarted: chunksReceived > 0,
+      clientDisconnected: false,
+      retryCount,
+      failureStage: timedOutPhase ? "timeout" : "mid_stream",
       httpStatus: classified.httpStatus,
       code: classified.code,
       providerStatus: classified.providerStatus,
       safeProviderDetail: classified.safeProviderDetail,
     });
 
+    streamEndedNormally = true;
     res.write(
       `data: ${JSON.stringify({
         type: "error",
@@ -1265,6 +1476,7 @@ export async function handleChatStream(
         category: classified.category,
         retryable: classified.retryable,
         retryAfterSeconds: classified.retryAfterSeconds,
+        continuable: chunksReceived > 0,
         partialPreserved: chunksReceived > 0,
         message: classified.message,
       })}\n\n`

@@ -1,7 +1,10 @@
+import "katex/dist/katex.min.css";
 import { Check, Copy } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
+import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 
 function isSafeHref(href: string | undefined): boolean {
   if (!href) return false;
@@ -73,7 +76,17 @@ export function MarkdownRenderer({ content }: { content: string }) {
   return (
     <div className="averon-prose break-words">
       <Markdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[
+          [
+            rehypeKatex,
+            {
+              strict: false,
+              throwOnError: false,
+              trust: false,
+            },
+          ],
+        ]}
         components={{
           a({ href, children }) {
             if (!isSafeHref(href)) {

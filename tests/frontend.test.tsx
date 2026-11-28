@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthView } from "../src/components/AuthView";
 import { ChatWorkspace } from "../src/components/ChatWorkspace";
+import { MarkdownRenderer } from "../src/components/MarkdownRenderer";
 import { WelcomeScreen } from "../src/components/WelcomeScreen";
 
 vi.mock("../src/lib/averonApi", async () => {
@@ -229,11 +230,14 @@ describe("Averon AI Frontend Components", () => {
 
     // Trigger Regenerate -> fails with retryable 503 + Request ID -> click Retry
     streamMock.mockImplementationOnce(async () => ({
-      error: "The AI service is temporarily unavailable. Please retry.",
+      error: "The AI service is temporarily overloaded. Please retry shortly.",
       requestId: "req_retry_check_1",
       status: 503,
       retryable: true,
     }));
+
+    const truncateMock = vi.mocked(averonApi.truncateMessagesFrom);
+    truncateMock.mockClear();
 
     fireEvent.click(screen.getByRole("button", { name: /Regenerate/i }));
     await waitFor(() => {
@@ -259,10 +263,126 @@ describe("Averon AI Frontend Components", () => {
       expect(screen.getByText("Clean retry answer.")).toBeInTheDocument();
     });
     expect(rejectOrResolveSecond).toBeTruthy();
+    expect(truncateMock).toHaveBeenCalled();
 
     const userSavesAfterRetry = saveMock.mock.calls.filter(
       (call) => call[2] === "user"
     ).length;
     expect(userSavesAfterRetry).toBe(userSavesBeforeRetry);
+  });
+
+  it("supports Continue after mid-stream interruption without duplicating prefix or user messages", async () => {
+    const averonApi = await import("../src/lib/averonApi");
+    const streamMock = vi.mocked(averonApi.streamChatCompletion);
+    const updateMock = vi.mocked(averonApi.updateMessageContent);
+    const saveMock = vi.mocked(averonApi.saveMessage);
+    streamMock.mockClear();
+    updateMock.mockClear();
+    saveMock.mockClear();
+
+    streamMock.mockImplementationOnce(async ({ onDelta }) => {
+      onDelta("Step 1 complete. ");
+      return {
+        error: "Connection interrupted. You can continue or retry.",
+        requestId: "req_mid_drop_1",
+        status: 502,
+        category: "stream_interrupted",
+        retryable: true,
+        continuable: true,
+        partialPreserved: true,
+      };
+    });
+
+    render(
+      <ChatWorkspace
+        user={{ id: "user-1", email: "user@averon.ai", displayName: "Kunj" }}
+        model="gemini-4-hydrogen"
+        mode="preview"
+        onUserUpdated={vi.fn()}
+        onSignOut={vi.fn()}
+        onNavigate={vi.fn()}
+      />
+    );
+
+    const textarea = screen.getByLabelText("Message Averon AI");
+    fireEvent.change(textarea, { target: { value: "Solve quadratic derivation" } });
+    fireEvent.submit(textarea.closest("form")!);
+
+    await waitFor(() => {
+      expect(screen.getByText("Step 1 complete.")).toBeInTheDocument();
+      expect(
+        screen.getAllByRole("button", { name: /^Continue$/i }).length
+      ).toBeGreaterThanOrEqual(1);
+      expect(screen.getByRole("button", { name: /^Retry$/i })).toBeInTheDocument();
+    });
+
+    const userSavesBeforeContinue = saveMock.mock.calls.filter(
+      (call) => call[2] === "user"
+    ).length;
+
+    streamMock.mockImplementationOnce(async ({ onDelta }) => {
+      onDelta("Step 2 finished.");
+      return { model: "gemini-4-hydrogen" };
+    });
+
+    const continueBtns = screen.getAllByRole("button", { name: /^Continue$/i });
+    fireEvent.click(continueBtns[continueBtns.length - 1]);
+
+    await waitFor(() => {
+      expect(screen.getByText("Step 1 complete. Step 2 finished.")).toBeInTheDocument();
+    });
+
+    expect(streamMock).toHaveBeenCalledTimes(2);
+    const secondCallArgs = streamMock.mock.calls[1][0];
+    expect(
+      secondCallArgs.messages.some(
+        (m) => m.role === "assistant" && m.content.includes("Step 1 complete.")
+      )
+    ).toBe(true);
+    expect(updateMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(String),
+      "Step 1 complete. Step 2 finished.",
+      "completed"
+    );
+    const userSavesAfterContinue = saveMock.mock.calls.filter(
+      (call) => call[2] === "user"
+    ).length;
+    expect(userSavesAfterContinue).toBe(userSavesBeforeContinue);
+  });
+
+  it("renders inline and block LaTeX math with KaTeX while leaving code blocks and links safe", () => {
+    const sample = [
+      "Solve $x_2$ using $\\frac{b^2-k}{a}$ and $\\cdot$ product.",
+      "",
+      "$$",
+      "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
+      "$$",
+      "",
+      "Inline code `$x_2$` stays literal.",
+      "",
+      "```ts",
+      "const formula = '$x^2 + b*x$';",
+      "```",
+      "",
+      "[Unsafe](javascript:alert(1))",
+    ].join("\n");
+
+    const { container } = render(<MarkdownRenderer content={sample} />);
+
+    // KaTeX elements rendered for inline + display math
+    expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(4);
+    expect(container.querySelectorAll(".katex-display").length).toBe(1);
+
+    // Code block & inline code were NOT parsed as KaTeX
+    const codeText = Array.from(container.querySelectorAll("code"))
+      .map((el) => el.textContent)
+      .join("\n");
+    expect(codeText).toContain("$x_2$");
+    expect(codeText).toContain("const formula = '$x^2 + b*x$';");
+
+    // Unsafe javascript: URL was neutralized
+    const unsafeAnchor = container.querySelector('a[href^="javascript:"]');
+    expect(unsafeAnchor).toBeNull();
   });
 });

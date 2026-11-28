@@ -123,6 +123,7 @@ export function ChatWorkspace({
     message: string;
     requestId?: string;
     retryable?: boolean;
+    continuable?: boolean;
   } | null>(null);
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -141,6 +142,8 @@ export function ChatWorkspace({
     convId: string;
     history: Array<{ role: "user" | "assistant"; content: string }>;
     attachments?: ChatAttachment[];
+    partialMessageId?: string;
+    partialContent?: string;
   } | null>(null);
   const activeConversationIdRef = useRef<string | null>(activeConversationId);
   const skipNextLoadConvRef = useRef<string | null>(null);
@@ -151,7 +154,11 @@ export function ChatWorkspace({
   const setErrorBanner = useCallback(
     (
       message: string | null,
-      details?: { requestId?: string; retryable?: boolean }
+      details?: {
+        requestId?: string;
+        retryable?: boolean;
+        continuable?: boolean;
+      }
     ) => {
       if (!message) {
         setErrorInfo(null);
@@ -161,6 +168,7 @@ export function ChatWorkspace({
         message,
         requestId: details?.requestId,
         retryable: details?.retryable,
+        continuable: details?.continuable,
       });
     },
     []
@@ -355,36 +363,66 @@ export function ChatWorkspace({
   const runAssistantTurn = async (
     convId: string,
     historyForApi: Array<{ role: "user" | "assistant"; content: string }>,
-    turnAttachments?: ChatAttachment[]
+    turnAttachments?: ChatAttachment[],
+    continuation?: { existingMessageId: string; existingContent: string }
   ) => {
     setErrorBanner(null);
     lastFailedTurnRef.current = null;
     setIsStreaming(true);
     setStreamPhase("thinking");
 
-    const assistantTempId = `temp-assistant-${Date.now()}`;
-    const placeholder: ChatMessage = {
-      id: assistantTempId,
-      conversationId: convId,
-      role: "assistant",
-      content: "",
-      status: "streaming",
-      createdAt: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, placeholder]);
+    const targetMessageId =
+      continuation?.existingMessageId ?? `temp-assistant-${Date.now()}`;
+    const basePrefix = continuation?.existingContent ?? "";
+
+    if (continuation) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === targetMessageId ? { ...m, status: "streaming" } : m
+        )
+      );
+    } else {
+      const placeholder: ChatMessage = {
+        id: targetMessageId,
+        conversationId: convId,
+        role: "assistant",
+        content: "",
+        status: "streaming",
+        createdAt: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, placeholder]);
+    }
+
+    const apiMessages = continuation
+      ? [
+          ...historyForApi,
+          { role: "assistant" as const, content: basePrefix },
+          {
+            role: "user" as const,
+            content:
+              "Continue your previous response seamlessly from exactly where it stopped. Do not repeat any text you already wrote.",
+          },
+        ]
+      : historyForApi;
 
     const controller = new AbortController();
     abortRef.current = controller;
 
-    let accumulated = "";
+    let deltaAccumulated = "";
     let finalStatus: "completed" | "stopped" | "error" = "completed";
+    let pendingFailure: {
+      message: string;
+      requestId?: string;
+      retryable?: boolean;
+      continuable?: boolean;
+    } | null = null;
 
     try {
       const result = await streamChatCompletion({
         conversationId: convId,
         model,
-        messages: historyForApi,
-        attachments: turnAttachments,
+        messages: apiMessages,
+        attachments: continuation ? undefined : turnAttachments,
         signal: controller.signal,
         onStatus: (phase) => {
           if (activeConversationIdRef.current === convId) {
@@ -392,11 +430,12 @@ export function ChatWorkspace({
           }
         },
         onDelta: (delta) => {
-          accumulated += delta;
+          deltaAccumulated += delta;
+          const combined = `${basePrefix}${deltaAccumulated}`;
           if (activeConversationIdRef.current === convId) {
             setMessages((prev) =>
               prev.map((m) =>
-                m.id === assistantTempId ? { ...m, content: accumulated } : m
+                m.id === targetMessageId ? { ...m, content: combined } : m
               )
             );
           }
@@ -409,41 +448,25 @@ export function ChatWorkspace({
           return;
         }
         finalStatus = "error";
-        if (activeConversationIdRef.current === convId) {
-          if (result.retryable) {
-            lastFailedTurnRef.current = {
-              convId,
-              history: historyForApi,
-              attachments: turnAttachments,
-            };
-          }
-          setErrorBanner(result.error, {
-            requestId: result.requestId,
-            retryable: result.retryable,
-          });
-          if (!accumulated) {
-            setMessages((prev) => prev.filter((m) => m.id !== assistantTempId));
-            return;
-          }
-        } else {
-          return;
-        }
+        const combined = `${basePrefix}${deltaAccumulated}`.trim();
+        pendingFailure = {
+          message: result.error,
+          requestId: result.requestId,
+          retryable: result.retryable ?? true,
+          continuable: (result.continuable ?? false) || combined.length > 0,
+        };
       }
     } catch (err) {
       if ((err as Error).name === "AbortError") {
         finalStatus = "stopped";
       } else {
         finalStatus = "error";
-        if (activeConversationIdRef.current === convId) {
-          lastFailedTurnRef.current = {
-            convId,
-            history: historyForApi,
-            attachments: turnAttachments,
-          };
-          setErrorBanner("Connection interrupted. Try continuing or regenerating.", {
-            retryable: true,
-          });
-        }
+        const combined = `${basePrefix}${deltaAccumulated}`.trim();
+        pendingFailure = {
+          message: "Connection interrupted. You can continue or retry.",
+          retryable: true,
+          continuable: combined.length > 0,
+        };
       }
     } finally {
       abortRef.current = null;
@@ -451,28 +474,64 @@ export function ChatWorkspace({
       setStreamPhase("idle");
     }
 
-    if (accumulated.trim()) {
-      const savedAssistant = await saveMessage(
-        user.id,
-        convId,
-        "assistant",
-        accumulated,
-        finalStatus
-      );
+    const fullContent = `${basePrefix}${deltaAccumulated}`;
+    let persistedId = targetMessageId;
+
+    if (fullContent.trim()) {
+      let persisted: ChatMessage | null = null;
+      if (continuation && !targetMessageId.startsWith("temp-")) {
+        persisted = await updateMessageContent(
+          convId,
+          targetMessageId,
+          fullContent,
+          finalStatus
+        );
+      } else {
+        persisted = await saveMessage(
+          user.id,
+          convId,
+          "assistant",
+          fullContent,
+          finalStatus
+        );
+      }
+
+      if (persisted) {
+        persistedId = persisted.id;
+      }
+
       if (activeConversationIdRef.current === convId) {
         setMessages((prev) =>
           prev.map((m) =>
-            m.id === assistantTempId
-              ? savedAssistant ?? {
+            m.id === targetMessageId
+              ? persisted ?? {
                   ...m,
+                  content: fullContent,
                   status: finalStatus,
                 }
               : m
           )
         );
       }
-    } else if (activeConversationIdRef.current === convId) {
-      setMessages((prev) => prev.filter((m) => m.id !== assistantTempId));
+    } else if (activeConversationIdRef.current === convId && !continuation) {
+      setMessages((prev) => prev.filter((m) => m.id !== targetMessageId));
+    }
+
+    if (pendingFailure && activeConversationIdRef.current === convId) {
+      if (pendingFailure.retryable || pendingFailure.continuable) {
+        lastFailedTurnRef.current = {
+          convId,
+          history: historyForApi,
+          attachments: turnAttachments,
+          partialMessageId: fullContent.trim() ? persistedId : undefined,
+          partialContent: fullContent.trim() ? fullContent : undefined,
+        };
+      }
+      setErrorBanner(pendingFailure.message, {
+        requestId: pendingFailure.requestId,
+        retryable: pendingFailure.retryable,
+        continuable: pendingFailure.continuable,
+      });
     }
   };
 
@@ -567,7 +626,64 @@ export function ChatWorkspace({
 
     inFlightRequestRef.current = true;
     try {
+      if (failed.partialMessageId) {
+        await truncateMessagesFrom(failed.convId, failed.partialMessageId, true);
+        setMessages((prev) =>
+          prev.filter((m) => m.id !== failed.partialMessageId)
+        );
+      }
       await runAssistantTurn(failed.convId, failed.history, failed.attachments);
+    } finally {
+      inFlightRequestRef.current = false;
+    }
+  };
+
+  const handleContinueLastFailed = async () => {
+    if (inFlightRequestRef.current || isStreaming) return;
+    const failed = lastFailedTurnRef.current;
+    if (
+      !failed ||
+      failed.convId !== activeConversationId ||
+      !failed.partialMessageId ||
+      !failed.partialContent
+    ) {
+      return;
+    }
+
+    inFlightRequestRef.current = true;
+    try {
+      await runAssistantTurn(
+        failed.convId,
+        failed.history,
+        undefined,
+        {
+          existingMessageId: failed.partialMessageId,
+          existingContent: failed.partialContent,
+        }
+      );
+    } finally {
+      inFlightRequestRef.current = false;
+    }
+  };
+
+  const handleContinueMessage = async (assistantMessageIndex: number) => {
+    if (inFlightRequestRef.current || isStreaming || !activeConversationId) return;
+    const targetMsg = messages[assistantMessageIndex];
+    const prefix = messages.slice(0, assistantMessageIndex);
+    const hasUser = prefix.some((m) => m.role === "user");
+    if (!hasUser || !targetMsg || !targetMsg.content.trim()) return;
+
+    inFlightRequestRef.current = true;
+    try {
+      await runAssistantTurn(
+        activeConversationId,
+        prefix.map((m) => ({ role: m.role, content: m.content })),
+        undefined,
+        {
+          existingMessageId: targetMsg.id,
+          existingContent: targetMsg.content,
+        }
+      );
     } finally {
       inFlightRequestRef.current = false;
     }
@@ -1037,14 +1153,25 @@ export function ChatWorkspace({
                                 </button>
 
                                 {isLastAssistant && !isStreaming && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRegenerate(idx)}
-                                    className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg px-2 py-1 transition-colors hover:bg-slate-800/70 hover:text-slate-200 focus-visible:outline-2 focus-visible:outline-[#38BDF8]"
-                                  >
-                                    <RotateCcw className="h-3.5 w-3.5" />
-                                    <span>Regenerate</span>
-                                  </button>
+                                  <>
+                                    {(msg.status === "error" || msg.status === "stopped") && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleContinueMessage(idx)}
+                                        className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-sky-400/25 bg-sky-500/10 px-2.5 py-1 text-sky-200 transition-colors hover:bg-sky-500/20 focus-visible:outline-2 focus-visible:outline-[#38BDF8]"
+                                      >
+                                        <span>Continue</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRegenerate(idx)}
+                                      className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg px-2 py-1 transition-colors hover:bg-slate-800/70 hover:text-slate-200 focus-visible:outline-2 focus-visible:outline-[#38BDF8]"
+                                    >
+                                      <RotateCcw className="h-3.5 w-3.5" />
+                                      <span>Regenerate</span>
+                                    </button>
+                                  </>
                                 )}
 
                                 {msg.status === "stopped" && (
@@ -1078,16 +1205,30 @@ export function ChatWorkspace({
                     </div>
                   )}
                 </div>
-                {errorInfo.retryable && lastFailedTurnRef.current && (
-                  <button
-                    type="button"
-                    onClick={handleRetryLastFailed}
-                    disabled={isStreaming}
-                    className="inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-lg border border-red-400/35 bg-red-500/15 px-3 py-1 text-xs font-medium text-red-100 transition-colors hover:bg-red-500/25 disabled:opacity-50"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    <span>Retry</span>
-                  </button>
+                {lastFailedTurnRef.current && (
+                  <div className="flex shrink-0 items-center gap-2">
+                    {errorInfo.continuable && lastFailedTurnRef.current.partialMessageId && (
+                      <button
+                        type="button"
+                        onClick={handleContinueLastFailed}
+                        disabled={isStreaming}
+                        className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-3 py-1 text-xs font-medium text-sky-100 transition-colors hover:bg-sky-500/25 disabled:opacity-50"
+                      >
+                        <span>Continue</span>
+                      </button>
+                    )}
+                    {errorInfo.retryable && (
+                      <button
+                        type="button"
+                        onClick={handleRetryLastFailed}
+                        disabled={isStreaming}
+                        className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-red-400/35 bg-red-500/15 px-3 py-1 text-xs font-medium text-red-100 transition-colors hover:bg-red-500/25 disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        <span>Retry</span>
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             )}
