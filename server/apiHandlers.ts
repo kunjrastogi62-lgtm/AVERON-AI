@@ -93,12 +93,16 @@ export function applyApiCors(
   if (origin) {
     let originAllowed = false;
     try {
-      const originHost = new URL(origin).host;
+      const parsedOrigin = new URL(origin);
+      const originHost = parsedOrigin.host;
       if (host && originHost === String(host)) {
         originAllowed = true;
       }
-      if (configuredOrigin && origin === configuredOrigin) {
-        originAllowed = true;
+      if (configuredOrigin) {
+        const normalizedConfigured = new URL(configuredOrigin).origin;
+        if (parsedOrigin.origin === normalizedConfigured) {
+          originAllowed = true;
+        }
       }
     } catch {
       originAllowed = false;

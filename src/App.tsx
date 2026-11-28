@@ -1,9 +1,18 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { AnimatedBackground } from "./components/AnimatedBackground";
-import { AuthView } from "./components/AuthView";
-import { ChatWorkspace } from "./components/ChatWorkspace";
-import { LegalPages } from "./components/LegalPages";
 import { WelcomeScreen } from "./components/WelcomeScreen";
+
+const AuthView = lazy(() =>
+  import("./components/AuthView").then((m) => ({ default: m.AuthView }))
+);
+const ChatWorkspace = lazy(() =>
+  import("./components/ChatWorkspace").then((m) => ({
+    default: m.ChatWorkspace,
+  }))
+);
+const LegalPages = lazy(() =>
+  import("./components/LegalPages").then((m) => ({ default: m.LegalPages }))
+);
 import {
   extractSupabaseProfile,
   fetchHealthStatus,
@@ -203,31 +212,42 @@ export default function App() {
         />
       )}
 
-      {(route === "/auth" || route === "/auth/reset") && (
-        <AuthView
-          initialTab={route === "/auth/reset" ? "reset" : "signin"}
-          mode={mode}
-          externalError={oauthError}
-          configWarning={configWarning}
-          onSuccess={handleAuthSuccess}
-          onNavigate={(r) => navigate(r)}
-        />
-      )}
+      <Suspense
+        fallback={
+          <div
+            aria-busy="true"
+            className="relative z-10 flex min-h-[100dvh] items-center justify-center bg-transparent"
+          >
+            <div className="h-6 w-6 animate-spin rounded-full border-2 border-slate-600 border-t-sky-400" />
+          </div>
+        }
+      >
+        {(route === "/auth" || route === "/auth/reset") && (
+          <AuthView
+            initialTab={route === "/auth/reset" ? "reset" : "signin"}
+            mode={mode}
+            externalError={oauthError}
+            configWarning={configWarning}
+            onSuccess={handleAuthSuccess}
+            onNavigate={(r) => navigate(r)}
+          />
+        )}
 
-      {route === "/chat" && user && (
-        <ChatWorkspace
-          user={user}
-          model={model}
-          mode={mode}
-          onUserUpdated={setUser}
-          onSignOut={handleSignOut}
-          onNavigate={(r) => navigate(r)}
-        />
-      )}
+        {route === "/chat" && user && (
+          <ChatWorkspace
+            user={user}
+            model={model}
+            mode={mode}
+            onUserUpdated={setUser}
+            onSignOut={handleSignOut}
+            onNavigate={(r) => navigate(r)}
+          />
+        )}
 
-      {(route === "/privacy" || route === "/terms" || route === "/cookies") && (
-        <LegalPages route={route} onNavigate={(r) => navigate(r)} />
-      )}
+        {(route === "/privacy" || route === "/terms" || route === "/cookies") && (
+          <LegalPages route={route} onNavigate={(r) => navigate(r)} />
+        )}
+      </Suspense>
     </div>
   );
 }

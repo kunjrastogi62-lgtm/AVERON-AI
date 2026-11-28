@@ -45,4 +45,18 @@ describe("Supabase Schema & Vercel Routing Invariants", () => {
     expect(sources).toContain("/api/ai/chat");
     expect(sources.at(-1)).toBe("/((?!api/).*)");
   });
+
+  it("includes an idempotent non-destructive migration in supabase/migrations/", () => {
+    const migrationPath = path.resolve(
+      process.cwd(),
+      "supabase/migrations/20261128000001_init_averon_schema.sql"
+    );
+    expect(fs.existsSync(migrationPath)).toBe(true);
+    const migrationSql = fs.readFileSync(migrationPath, "utf8");
+    const executableSql = migrationSql.replace(/--.*$/gm, "");
+    expect(executableSql).not.toMatch(/\bdrop\s+table\b/i);
+    expect(executableSql).not.toMatch(/\btruncate\b/i);
+    expect(migrationSql).toContain("grant execute on function public.increment_usage_counter(integer) to authenticated");
+    expect(migrationSql).toContain("trg_messages_touch_conversation");
+  });
 });

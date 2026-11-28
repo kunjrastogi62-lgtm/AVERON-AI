@@ -43,6 +43,9 @@ create table if not exists public.messages (
 create index if not exists idx_messages_conversation_created
   on public.messages (conversation_id, created_at asc);
 
+create index if not exists idx_messages_user_id
+  on public.messages (user_id);
+
 -- 4. User Settings
 create table if not exists public.user_settings (
   user_id uuid primary key references public.profiles(id) on delete cascade,
@@ -110,6 +113,24 @@ create trigger trg_user_settings_updated_at
   before update on public.user_settings
   for each row execute function public.handle_updated_at();
 
+create or replace function public.touch_conversation_updated_at()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+begin
+  update public.conversations
+    set updated_at = now()
+    where id = new.conversation_id;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_messages_touch_conversation on public.messages;
+create trigger trg_messages_touch_conversation
+  after insert on public.messages
+  for each row execute function public.touch_conversation_updated_at();
+
 -- Auto-create profile & settings on signup (email or Google OAuth)
 create or replace function public.handle_new_user()
 returns trigger
@@ -144,6 +165,25 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_user();
 
+insert into public.profiles (id, email, display_name, avatar_url)
+select
+  u.id,
+  coalesce(u.email, ''),
+  coalesce(
+    nullif(trim(u.raw_user_meta_data ->> 'display_name'), ''),
+    nullif(trim(u.raw_user_meta_data ->> 'full_name'), ''),
+    nullif(trim(u.raw_user_meta_data ->> 'name'), ''),
+    split_part(coalesce(u.email, 'User'), '@', 1)
+  ),
+  u.raw_user_meta_data ->> 'avatar_url'
+from auth.users u
+on conflict (id) do nothing;
+
+insert into public.user_settings (user_id)
+select p.id
+from public.profiles p
+on conflict (user_id) do nothing;
+
 -- Atomic daily usage counter RPC (called server-side with user's authenticated token)
 create or replace function public.increment_usage_counter(p_tokens integer default 0)
 returns integer
@@ -170,6 +210,9 @@ begin
   return v_count;
 end;
 $$;
+
+revoke all on function public.increment_usage_counter(integer) from public, anon;
+grant execute on function public.increment_usage_counter(integer) to authenticated;
 
 -- Enable Row Level Security across all tables
 alter table public.profiles enable row level security;
@@ -331,6 +374,7 @@ on conflict (id) do nothing;
 drop policy if exists "Users manage own private objects" on storage.objects;
 create policy "Users manage own private objects"
   on storage.objects for all
+  to authenticated
   using (
     bucket_id = 'averon-private-uploads'
     and (storage.foldername(name))[1] = auth.uid()::text
