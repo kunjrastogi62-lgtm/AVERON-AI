@@ -162,20 +162,33 @@ export default function App() {
       let resolvedMode: PersistenceMode;
       let warning: string | null = null;
 
-      if (clientReady && (health.mode === "supabase" || !health.ok)) {
+      if (clientReady) {
         resolvedMode = "supabase";
-      } else if (health.mode === "supabase" && !clientReady) {
+        if (health.ok && !health.supabaseConfigured) {
+          warning =
+            "Client Supabase is configured, but server SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY is missing for backend API verification.";
+        }
+      } else if (health.mode === "supabase") {
         resolvedMode = "unconfigured";
         warning =
           "Server is in Supabase mode, but public Supabase client credentials are missing or invalid.";
-      } else if (clientReady && health.mode === "preview") {
-        resolvedMode = "unconfigured";
-        warning =
-          "Client has Supabase configured, but server SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY is missing.";
       } else if (health.mode === "unconfigured") {
         resolvedMode = "unconfigured";
-        warning =
-          "Authentication is not configured. Please contact the application administrator.";
+        const diag = health.diagnostics;
+        if (diag && (!diag.hasSupabaseUrl || !diag.hasSupabasePublicKey)) {
+          const missing = [
+            !diag.hasSupabaseUrl ? "SUPABASE_URL / VITE_SUPABASE_URL" : null,
+            !diag.hasSupabasePublicKey
+              ? "SUPABASE_PUBLISHABLE_KEY / VITE_SUPABASE_PUBLISHABLE_KEY"
+              : null,
+          ]
+            .filter(Boolean)
+            .join(" and ");
+          warning = `Authentication is not configured. Missing deployment environment variable(s): ${missing}.`;
+        } else {
+          warning =
+            "Authentication is not configured. Please contact the application administrator.";
+        }
       } else {
         resolvedMode = "preview";
       }

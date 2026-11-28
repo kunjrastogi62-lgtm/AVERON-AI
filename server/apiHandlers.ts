@@ -87,7 +87,8 @@ export function applyApiCors(
   res: ServerResponse
 ): boolean {
   const origin = req.headers.origin;
-  const host = req.headers["x-forwarded-host"] || req.headers.host;
+  const rawHost = req.headers["x-forwarded-host"] || req.headers.host;
+  const host = rawHost ? String(rawHost).split(",")[0].trim() : "";
   const configuredOrigin =
     process.env.APP_ORIGIN?.trim() || process.env.APP_URL?.trim();
 
@@ -96,7 +97,7 @@ export function applyApiCors(
     try {
       const parsedOrigin = new URL(origin);
       const originHost = parsedOrigin.host;
-      if (host && originHost === String(host)) {
+      if (host && originHost === host) {
         originAllowed = true;
       }
       if (configuredOrigin) {

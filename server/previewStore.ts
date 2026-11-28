@@ -70,11 +70,23 @@ function resolveSessionSecret(): string {
   }
 }
 
-const RUNTIME_SESSION_SECRET = resolveSessionSecret();
+let cachedSessionSecret: string | null = null;
+
+function getSessionSecret(): string {
+  if (cachedSessionSecret) return cachedSessionSecret;
+  cachedSessionSecret = resolveSessionSecret();
+  return cachedSessionSecret;
+}
 
 let testIsolationMode = false;
+let storeInitialized = false;
 let lastLoadedMtimeMs = 0;
-let memoryStore: PreviewDatabase = loadInitialStore();
+let memoryStore: PreviewDatabase = {
+  users: [],
+  conversations: [],
+  messages: [],
+  dailyUsage: {},
+};
 
 function loadInitialStore(): PreviewDatabase {
   try {
@@ -108,6 +120,11 @@ function loadInitialStore(): PreviewDatabase {
 
 function syncStoreFromDisk(): void {
   if (testIsolationMode) return;
+  if (!storeInitialized) {
+    storeInitialized = true;
+    memoryStore = loadInitialStore();
+    return;
+  }
   try {
     if (fs.existsSync(DATA_FILE)) {
       const stat = fs.statSync(DATA_FILE);
@@ -174,7 +191,7 @@ export function createSessionToken(user: PreviewUser): string {
   };
   const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
   const sig = crypto
-    .createHmac("sha256", RUNTIME_SESSION_SECRET)
+    .createHmac("sha256", getSessionSecret())
     .update(encoded)
     .digest("base64url");
   return `${encoded}.${sig}`;
@@ -187,7 +204,7 @@ export function verifySessionToken(token: string): PreviewUser | null {
     if (parts.length !== 2) return null;
     const [encoded, sig] = parts;
     const expectedSig = crypto
-      .createHmac("sha256", RUNTIME_SESSION_SECRET)
+      .createHmac("sha256", getSessionSecret())
       .update(encoded)
       .digest("base64url");
     const sigBuf = Buffer.from(sig);

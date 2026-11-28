@@ -70,11 +70,29 @@ function checkMinuteRateLimit(userId: string, maxPerMinute = 20): boolean {
   return true;
 }
 
+export function resolveServerSupabaseConfig(): {
+  url: string;
+  key: string;
+} {
+  const url =
+    process.env.SUPABASE_URL?.trim() ||
+    process.env.VITE_SUPABASE_URL?.trim() ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() ||
+    "";
+  const key =
+    process.env.SUPABASE_PUBLISHABLE_KEY?.trim() ||
+    process.env.SUPABASE_ANON_KEY?.trim() ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
+    process.env.VITE_SUPABASE_ANON_KEY?.trim() ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY?.trim() ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() ||
+    "";
+  return { url, key };
+}
+
 export function isSupabaseServerConfigured(): boolean {
-  return Boolean(
-    process.env.SUPABASE_URL?.trim() &&
-      process.env.SUPABASE_PUBLISHABLE_KEY?.trim()
-  );
+  const { url, key } = resolveServerSupabaseConfig();
+  return Boolean(url && key);
 }
 
 export function isPreviewAuthAllowed(): boolean {
@@ -136,10 +154,8 @@ export async function verifyAuthenticatedUser(
   if (!token) return null;
 
   if (isSupabaseServerConfigured()) {
-    const supabase = createClient(
-      process.env.SUPABASE_URL!.trim(),
-      process.env.SUPABASE_PUBLISHABLE_KEY!.trim()
-    );
+    const { url, key } = resolveServerSupabaseConfig();
+    const supabase = createClient(url, key);
     const { data, error } = await supabase.auth.getUser(token);
     if (error || !data.user) {
       return null;
@@ -191,8 +207,7 @@ function isSafePublicSupabaseKey(key: string): boolean {
 }
 
 export function getHealthPayload() {
-  const supabaseUrl = process.env.SUPABASE_URL?.trim() || "";
-  const supabaseKey = process.env.SUPABASE_PUBLISHABLE_KEY?.trim() || "";
+  const { url: supabaseUrl, key: supabaseKey } = resolveServerSupabaseConfig();
   const supabaseConfigured = Boolean(supabaseUrl && supabaseKey);
   const safePublicConfig =
     supabaseConfigured && isSafePublicSupabaseKey(supabaseKey)
@@ -208,6 +223,10 @@ export function getHealthPayload() {
     : previewAllowed
       ? ("preview" as const)
       : ("unconfigured" as const);
+  const geminiConfigured = Boolean(
+    process.env.GEMINI_API_KEY?.trim() &&
+      process.env.GEMINI_API_KEY.trim() !== "MY_GEMINI_API_KEY"
+  );
 
   return {
     ok: true,
@@ -216,11 +235,13 @@ export function getHealthPayload() {
     previewAllowed,
     previewPersistent,
     supabasePublicConfig: safePublicConfig,
+    diagnostics: {
+      hasSupabaseUrl: Boolean(supabaseUrl),
+      hasSupabasePublicKey: Boolean(supabaseKey),
+      hasGeminiKey: geminiConfigured,
+    },
     model: getActiveModel(),
-    geminiConfigured: Boolean(
-      process.env.GEMINI_API_KEY?.trim() &&
-        process.env.GEMINI_API_KEY.trim() !== "MY_GEMINI_API_KEY"
-    ),
+    geminiConfigured,
   };
 }
 
@@ -300,17 +321,14 @@ export async function handleChatStream(
   // Enforce conversation ownership when conversationId is provided
   if (parsed.data.conversationId) {
     if (isSupabaseServerConfigured()) {
-      const supabase = createClient(
-        process.env.SUPABASE_URL!.trim(),
-        process.env.SUPABASE_PUBLISHABLE_KEY!.trim(),
-        {
-          global: {
-            headers: {
-              Authorization: `Bearer ${caller.token}`,
-            },
+      const { url, key } = resolveServerSupabaseConfig();
+      const supabase = createClient(url, key, {
+        global: {
+          headers: {
+            Authorization: `Bearer ${caller.token}`,
           },
-        }
-      );
+        },
+      });
       const { data: ownedConv, error: convErr } = await supabase
         .from("conversations")
         .select("id")

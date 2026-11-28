@@ -449,4 +449,24 @@ describe("Averon AI Authentication State Machine, Token Refresh & Recovery", () 
       expect(mock.signOut).toHaveBeenCalledTimes(1);
     });
   });
+
+  it("triggers session invalidation on PGRST303 expired JWT error from Supabase queries", async () => {
+    const mock = createMockSupabaseClient({
+      dbError: {
+        code: "PGRST303",
+        message: "JWT expired",
+      },
+    });
+    resetSupabaseClientForTests(mock.client);
+    setAuthoritativeMode("supabase");
+
+    const invalidated = vi.fn();
+    const unsub = subscribeToAuthInvalidation(invalidated);
+    await listConversations("u-expired");
+    unsub();
+
+    expect(invalidated).toHaveBeenCalledWith(
+      "Your session has expired. Please sign in again."
+    );
+  });
 });

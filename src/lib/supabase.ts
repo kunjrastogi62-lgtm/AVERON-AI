@@ -85,7 +85,10 @@ function createAveronSupabaseClient(
 }
 
 const buildUrl = import.meta.env.VITE_SUPABASE_URL?.trim() || "";
-const buildKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() || "";
+const buildKey =
+  import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
+  import.meta.env.VITE_SUPABASE_ANON_KEY?.trim() ||
+  "";
 
 let supabaseClient: SupabaseClient | null =
   buildUrl && buildKey ? createAveronSupabaseClient(buildUrl, buildKey) : null;

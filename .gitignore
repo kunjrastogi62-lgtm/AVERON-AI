@@ -6,4 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
-.averon-preview-data.json
+.averon-preview-data.json*
+.averon-preview-secret

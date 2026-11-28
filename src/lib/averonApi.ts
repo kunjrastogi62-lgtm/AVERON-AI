@@ -99,6 +99,7 @@ function handleSupabaseDbError(error: {
   if (
     error.status === 401 ||
     error.code === "PGRST301" ||
+    error.code === "PGRST303" ||
     msg.toLowerCase().includes("jwt expired") ||
     msg.toLowerCase().includes("invalid jwt")
   ) {

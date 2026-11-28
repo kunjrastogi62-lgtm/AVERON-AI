@@ -69,21 +69,32 @@ function createMockRes() {
 }
 
 describe("Averon AI Serverless API & Security Verification", () => {
-  const origSupabaseUrl = process.env.SUPABASE_URL;
-  const origSupabaseKey = process.env.SUPABASE_PUBLISHABLE_KEY;
+  const envKeys = [
+    "SUPABASE_URL",
+    "SUPABASE_PUBLISHABLE_KEY",
+    "SUPABASE_ANON_KEY",
+    "VITE_SUPABASE_URL",
+    "VITE_SUPABASE_PUBLISHABLE_KEY",
+    "VITE_SUPABASE_ANON_KEY",
+    "NEXT_PUBLIC_SUPABASE_URL",
+    "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY",
+    "NEXT_PUBLIC_SUPABASE_ANON_KEY",
+  ] as const;
+  const savedEnv: Record<string, string | undefined> = {};
 
   beforeEach(() => {
-    delete process.env.SUPABASE_URL;
-    delete process.env.SUPABASE_PUBLISHABLE_KEY;
+    for (const k of envKeys) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
     resetPreviewStoreForTests();
   });
 
   afterEach(() => {
-    if (origSupabaseUrl !== undefined) process.env.SUPABASE_URL = origSupabaseUrl;
-    else delete process.env.SUPABASE_URL;
-    if (origSupabaseKey !== undefined)
-      process.env.SUPABASE_PUBLISHABLE_KEY = origSupabaseKey;
-    else delete process.env.SUPABASE_PUBLISHABLE_KEY;
+    for (const k of envKeys) {
+      if (savedEnv[k] !== undefined) process.env[k] = savedEnv[k];
+      else delete process.env[k];
+    }
   });
 
   it("GET /api/health reports readiness and configured model", () => {
@@ -480,6 +491,43 @@ describe("Averon AI Serverless API & Security Verification", () => {
       if (origAllowPreview !== undefined)
         process.env.ALLOW_PREVIEW_AUTH = origAllowPreview;
       else delete process.env.ALLOW_PREVIEW_AUTH;
+    }
+  });
+
+  it("resolves Supabase mode on Vercel from VITE_SUPABASE_* / SUPABASE_ANON_KEY and normalizes comma-separated x-forwarded-host", async () => {
+    const origVercel = process.env.VERCEL;
+    try {
+      process.env.VERCEL = "1";
+      process.env.VITE_SUPABASE_URL = "https://vercel-env.supabase.co";
+      process.env.SUPABASE_ANON_KEY = "sb_publishable_vercel_anon_key";
+
+      const healthRes = createMockRes();
+      healthHandler(createMockReq({ method: "GET", url: "/api/health" }), healthRes);
+      const health = healthRes.getBodyJson<{
+        mode: string;
+        supabaseConfigured: boolean;
+        supabasePublicConfig?: { url: string; publishableKey: string };
+      }>();
+      expect(health.mode).toBe("supabase");
+      expect(health.supabaseConfigured).toBe(true);
+      expect(health.supabasePublicConfig?.url).toBe("https://vercel-env.supabase.co");
+
+      const corsRes = createMockRes();
+      await previewHandler(
+        createMockReq({
+          method: "POST",
+          url: "/api/auth/logout",
+          headers: {
+            "x-forwarded-host": "averon.vercel.app, internal-proxy.local",
+            origin: "https://averon.vercel.app",
+          },
+        }),
+        corsRes
+      );
+      expect(corsRes.statusCode).toBe(200);
+    } finally {
+      if (origVercel !== undefined) process.env.VERCEL = origVercel;
+      else delete process.env.VERCEL;
     }
   });
 });

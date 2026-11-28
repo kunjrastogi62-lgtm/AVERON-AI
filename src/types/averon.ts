@@ -67,6 +67,11 @@ export interface HealthStatus {
     url: string;
     publishableKey: string;
   };
+  diagnostics?: {
+    hasSupabaseUrl: boolean;
+    hasSupabasePublicKey: boolean;
+    hasGeminiKey: boolean;
+  };
   model: string;
   geminiConfigured: boolean;
 }
